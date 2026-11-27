@@ -1,5 +1,8 @@
 # syntax=docker/dockerfile:1
 
+# uv at a pinned exact version (issue #126): the judge venv is built with it, at build time only.
+ARG UV_VERSION=0.13.10
+
 # --- web UI ---------------------------------------------------------------------------------
 FROM node:24-bookworm-slim AS web
 WORKDIR /app/web
@@ -27,6 +30,28 @@ RUN git init -q /src && cd /src \
  && git remote add origin https://github.com/typesafe-ai/skills.git \
  && git fetch -q --depth 1 origin "$TYPESAFE_SKILLS_REF" && git checkout -q FETCH_HEAD \
  && mkdir -p /optional-skills && cp -r skills/typesafe-ai /optional-skills/
+
+# --- the Risk judge's Python venv (typesafe-sdk, locked) ------------------------------------
+# Built from the judge/ uv project with uv at a pinned exact version, at build time only: this uv
+# never reaches the runtime image. The venv is not a skills directory and is on no pi process's path.
+FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
+FROM node:24-bookworm-slim AS judge-venv
+COPY --from=uv /uv /usr/local/bin/uv
+# The same interpreter the runtime image gets from apt (Debian bookworm's python3, 3.11): the venv's
+# bin/python points at /usr/bin/python3, so it resolves in the runtime image too.
+RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates && rm -rf /var/lib/apt/lists/*
+# The system interpreter only, and copies instead of cache hardlinks: the venv must be a tree to copy.
+ENV UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_PYTHON_PREFERENCE=only-system \
+    UV_PROJECT_ENVIRONMENT=/opt/workbench/judge-venv
+WORKDIR /judge
+COPY judge/pyproject.toml judge/uv.lock ./
+# --locked installs exactly what uv.lock pins, with its hashes; --no-dev keeps dev groups out.
+# Built as root, and stripped of group/other write: the node user and the agents can read it, not change it.
+RUN uv sync --locked --no-dev \
+ && chmod -R go-w /opt/workbench/judge-venv \
+ && /opt/workbench/judge-venv/bin/python -I -c "import typesafe_sdk"
 
 # --- runtime --------------------------------------------------------------------------------
 FROM node:24-bookworm-slim
@@ -63,6 +88,9 @@ COPY --from=skills /skills /opt/workbench/skills
 # Workbench-bundled skills (asd-ste100, resolving-merge-conflicts), merged into the same dir pi scans.
 COPY skills/ /opt/workbench/skills/
 COPY --from=typesafe-skill /optional-skills /opt/workbench/optional-skills
+# The Risk judge's venv, owned by root and read-only to the node user (issue #126). Nothing calls it
+# yet; the server runs its Python in isolated mode for the TypeSafe SDK call (ADR 0005).
+COPY --from=judge-venv /opt/workbench/judge-venv /opt/workbench/judge-venv
 
 RUN mkdir -p /data && chown node:node /data
 USER node
@@ -72,7 +100,8 @@ ENV NODE_ENV=production \
     SKILLS_DIR=/opt/workbench/skills \
     OPTIONAL_SKILLS_DIR=/opt/workbench/optional-skills \
     PI_EXTENSION=/app/pi-extension/workbench.ts \
-    WEB_DIR=/app/web/dist
+    WEB_DIR=/app/web/dist \
+    TYPESAFE_PYTHON=/opt/workbench/judge-venv/bin/python
 VOLUME ["/data"]
 EXPOSE 8787
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
