@@ -1,0 +1,24 @@
+# The Risk judge's Python project (issue #126): the TypeSafe SDK the server runs in one subprocess
+# per System One call. The venv is not a skills directory and is on no pi process's path.
+#
+# Dependency vetting before locking (typesafe-sdk 0.7.6, read off PyPI): the PyPI project points at
+# the repository github.com/typesafe-ai/typesafe-sdk-python — "The official Python library for the
+# TypeSafe API", MIT-licensed, owned by the `typesafe-ai` organization (TypeSafe, typesafe.ai) — and
+# names "TypeSafe AI <support@typesafe.ai>" as its author. That is the same organization the
+# Dockerfile already trusts for the TypeSafe skill (typesafe-ai/skills).
+#
+# The venv: `uv sync --locked` here, or `/opt/workbench/judge-venv` in the image. See AGENTS.md
+# "Checks" for how the server and the tests find it (TYPESAFE_PYTHON).
+
+[project]
+name = "pi-workbench-judge"
+version = "0.0.0"
+description = "The Risk judge's TypeSafe System One call."
+requires-python = ">=3.11"
+dependencies = [
+    "typesafe-sdk==0.7.6",
+]
+
+[tool.uv]
+# A script host, not a package: uv installs the dependencies and builds no wheel of its own.
+package = false

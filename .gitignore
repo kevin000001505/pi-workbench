@@ -8,3 +8,6 @@ web/dist/
 
 # A worktree may link node_modules (a symlink, which "node_modules/" alone does not match).
 node_modules
+
+# The Risk judge's uv venv (issue #126): every machine builds it with `uv sync --locked`.
+judge/.venv/

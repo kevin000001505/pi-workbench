@@ -1,4 +1,7 @@
 **/node_modules
+# The judge venv is built in its own image stage, never copied from a dev machine.
+**/.venv
+**/__pycache__
 web/dist
 .data
 .skills
