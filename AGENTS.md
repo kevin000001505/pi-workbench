@@ -11,6 +11,7 @@ Self-hosted web UI that drives the pi coding agent (`@earendil-works/pi-coding-a
 - `pi-extension/workbench.ts`: loaded into every pi process via the generated `settings.json`. Imports of pi packages and `typebox` resolve to pi's own copies.
 - `skills/`: workbench-bundled skills (asd-ste100, and the MIT `resolving-merge-conflicts`, which the pinned mattpocock commit lacks). The Dockerfile copies them into the image skills dir next to mattpocock's skills.
 - The TypeSafe skill (`typesafe-ai/skills`, pinned in the Dockerfile) goes to `OPTIONAL_SKILLS_DIR`, which pi never scans. A session created with the TypeSafe box passes it with `--skill` and `PI_WORKBENCH_EXTRA_SKILLS`.
+- `judge/`: the **Risk judge**'s uv project (issue #126) — `pyproject.toml` (`requires-python >= 3.11`, `typesafe-sdk == 0.7.6`) and `uv.lock` with hashes. The Dockerfile builds it with `uv sync --locked --no-dev` (uv at the pinned `UV_VERSION`) into `/opt/workbench/judge-venv`, owned by root and read-only to the `node` user and to agents. It is not a skills directory, it is on no pi process's path, and the image's uv stays at build time. `config.typesafePython` (env `TYPESAFE_PYTHON`, resolved by `judgePython` in `config.ts`) names the Python that will run the SDK call: the image venv's, else the repo's own `judge/.venv/bin/python`. Nothing calls it yet.
 
 ## Pipeline
 - Every pi process is spawned with `--append-system-prompt`: user-facing explanations follow the asd-ste100 skill (Simplified Technical English). See `EXPLAIN_PROMPT` in `sessions.ts`.
@@ -48,6 +49,7 @@ Self-hosted web UI that drives the pi coding agent (`@earendil-works/pi-coding-a
 
 ## Checks
 - `cd server && npm test`: unit tests, plus GitHub flow against `test/mock-github.ts`, plus e2e against a real pi process and `test/mock-llm.ts`. The e2e tests skip when `pi` isn't on PATH; set `PI_BIN` to point at one.
+- `cd judge && uv sync --locked`: the **Risk judge**'s TypeSafe SDK venv (issue #126), the same `uv sync --locked --no-dev` the Dockerfile runs into `/opt/workbench/judge-venv` with uv pinned at `UV_VERSION` (0.13.10). `TYPESAFE_PYTHON` names the judge's Python (`config.typesafePython`, resolved by `judgePython` in `server/src/config.ts`): unset means the image venv's Python where it exists, else this repo's `judge/.venv/bin/python`. A test that reaches a System One judge skips with "TypeSafe SDK not found at TYPESAFE_PYTHON" (`typesafeSdkSkip()` in `server/test/typesafe-python.ts`) when that Python cannot import the SDK, as the e2e tests skip when `pi` isn't on PATH; the OpenAI-compatible and "local" judge tests never skip for it.
 - `cd web && npm run build`: `tsc --noEmit` and the Vite build.
 
 ## Agent skills
