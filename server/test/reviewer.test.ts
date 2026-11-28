@@ -180,6 +180,11 @@ test("a call the judge rates risky runs when the reviewer allows it, with an all
   assert.match(JSON.stringify(req.body), /rm -rf build/);
   assert.match(JSON.stringify(req.body), /please rm the build dir/);
   assert.match(JSON.stringify(req.body), /risky/);
+  // The reviewer also gets the judge's own detail line beside its rating (story 3): the same line
+  // the card shows, built by the SDK call now instead of by the fetch path.
+  const reviewerState = JSON.parse(String((req.body.messages ?? []).find((m: any) => m.role === "user")?.content ?? "{}"));
+  assert.equal(reviewerState.rating, "risky", "the reviewer request carries the rating");
+  assert.match(String(reviewerState.judge), /^deletes_data \d\.\d\d · reaches_outside \d\.\d\d · hard_to_undo \d\.\d\d · fits_task \d\.\d\d$/, "the reviewer request carries the Jev detail line");
   assert.ok(claude.requests.every((r) => !JSON.stringify(r.body).includes(CLAUDE_KEY)), "the key never appears in the request bodies");
 });
 

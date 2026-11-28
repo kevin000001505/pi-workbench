@@ -361,9 +361,73 @@ test("the judge subprocess carries no token, no master key, and no TYPESAFE_* va
     TYPESAFE_API_KEY: "a-jev-token-in-the-environment",
     TYPESAFE_BASE_URL: "https://api.typesafe.ai/v1",
     TYPESAFE_DEFAULT_MODEL: "jev-1.14.0",
-    TYPESAFE_LOGS_LEVEL: "debug",
+    TYPESAFE_LOG_LEVEL: "debug",
   });
   assert.deepEqual(Object.keys(env).sort(), ["HOME", "HTTPS_PROXY", "NO_PROXY", "PATH", "PI_WORKBENCH_SESSION"]);
+});
+
+test("the child the server starts carries that environment: no token, no master key, no TYPESAFE_*, the proxy variables kept", { skip }, async () => {
+  // The proof on the child itself, not on the filter function: a stand-in Python that writes the
+  // environment it was started with, then hands the call to the real one, so the judge still answers.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-jev-env-"));
+  const dump = path.join(dir, "env.txt");
+  const realPython = config.typesafePython;
+  const standIn = path.join(dir, "python");
+  fs.writeFileSync(standIn, `#!/bin/sh\n/bin/env > ${JSON.stringify(dump)}\nexec ${JSON.stringify(realPython)} "$@"\n`, { mode: 0o755 });
+  Object.assign(process.env, {
+    TYPESAFE_API_KEY: "env-jev-token-secret",
+    TYPESAFE_LOG_LEVEL: "debug",
+    WORKBENCH_MASTER_KEY: "env-master-key-secret",
+    HTTPS_PROXY: "http://proxy.test:8080",
+    NO_PROXY: "127.0.0.1",
+  });
+  config.typesafePython = standIn;
+  try {
+    const v = await judgePermission(PERM, settings(jev.url), saved);
+    assert.equal(v.outcome, "allow", "the stand-in Python ran the real one, which asked the saved judge URL");
+    const names = fs.readFileSync(dump, "utf8").split("\n").map((line) => line.split("=")[0]).filter(Boolean);
+    assert.ok(!names.includes("WORKBENCH_MASTER_KEY"), "no master key in the child");
+    assert.deepEqual(names.filter((name) => name.startsWith("TYPESAFE_")), [], "no TYPESAFE_* variable reaches the SDK");
+    for (const keep of ["PATH", "HOME", "HTTPS_PROXY", "NO_PROXY"]) assert.ok(names.includes(keep), `${keep} reaches the child`);
+  } finally {
+    config.typesafePython = realPython;
+    for (const name of ["TYPESAFE_API_KEY", "TYPESAFE_LOG_LEVEL", "WORKBENCH_MASTER_KEY", "HTTPS_PROXY", "NO_PROXY"]) delete process.env[name];
+  }
+});
+
+/** A stand-in Python the test writes, so the failure is the child's own and needs no SDK. It reads
+ * the request first, as the real script does, so the child's answer is what the server reads. */
+function standInPython(body: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-jev-child-"));
+  const python = path.join(dir, "python");
+  fs.writeFileSync(python, `#!/bin/sh\ncat > /dev/null\n${body}\n`, { mode: 0o755 });
+  return python;
+}
+
+test("a judge child whose stdout is more than one line is named for its own stdout, not for a missing SDK", async () => {
+  const savedPython = config.typesafePython;
+  config.typesafePython = standInPython(`echo 'a warning from the interpreter'\necho '{"ok":true,"result":{"model":"jev-latest","answers":{}}}'`);
+  try {
+    const v = await judgePermission(PERM, settings("http://127.0.0.1:1/v1"), { judgeToken: undefined, tokenOrigin: undefined });
+    assert.equal(v.outcome, "failed");
+    assert.match(v.note, /stdout is not one JSON line/, v.note);
+    assert.ok(!v.note.includes("is not installed"), `a working install is not called missing: ${v.note}`);
+  } finally {
+    config.typesafePython = savedPython;
+  }
+});
+
+test("a judge child that exits without answering names its exit code beside the reason", async () => {
+  const savedPython = config.typesafePython;
+  config.typesafePython = standInPython("exit 1");
+  try {
+    const v = await judgePermission(PERM, settings("http://127.0.0.1:1/v1"), { judgeToken: undefined, tokenOrigin: undefined });
+    assert.equal(v.outcome, "failed");
+    assert.match(v.note, /the TypeSafe SDK is not installed/, v.note);
+    assert.match(v.note, /exit code 1/, v.note);
+  } finally {
+    config.typesafePython = savedPython;
+  }
 });
 
 test("a TYPESAFE_* variable in the server's environment does not decide where Jev is called or with which key", { skip }, async () => {
