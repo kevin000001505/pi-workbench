@@ -88,9 +88,11 @@ COPY --from=skills /skills /opt/workbench/skills
 # Workbench-bundled skills (asd-ste100, resolving-merge-conflicts), merged into the same dir pi scans.
 COPY skills/ /opt/workbench/skills/
 COPY --from=typesafe-skill /optional-skills /opt/workbench/optional-skills
-# The Risk judge's venv, owned by root and read-only to the node user (issue #126). Nothing calls it
-# yet; the server runs its Python in isolated mode for the TypeSafe SDK call (ADR 0005).
+# The Risk judge's venv, owned by root and read-only to the node user (issue #126). The server runs
+# its Python in isolated mode with the judge script below, one subprocess per Jev call (ADR 0005).
 COPY --from=judge-venv /opt/workbench/judge-venv /opt/workbench/judge-venv
+# The judge script the server runs (server/src/jev.ts names it beside the venv's Python).
+COPY judge/system_one.py ./judge/
 
 RUN mkdir -p /data && chown node:node /data
 USER node

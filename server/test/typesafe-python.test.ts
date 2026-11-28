@@ -1,7 +1,7 @@
 /**
  * The judge's Python (issue #126): `TYPESAFE_PYTHON` names the Python that holds the TypeSafe SDK,
  * the image venv is the default, and the test helper says whether that Python can import the SDK.
- * Nothing calls the venv yet: these tests are the prefactor's whole check, beside the image build.
+ * The Runtime tests beside these are the Jev call itself (issue #127, `judge-sdk.test.ts`).
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -102,6 +102,9 @@ test("the Dockerfile builds the judge venv and names the same Python config.ts d
     `${JUDGE_VENV_PYTHON} -I -c "import typesafe_sdk"`,
     `COPY --from=judge-venv ${JUDGE_VENV} ${JUDGE_VENV}`,
   ]) assert.ok(dockerfile.includes(need), `the Dockerfile names ${need}`);
+  // The runtime stage carries the script the server runs with that Python (ADR 0005).
+  const runtime = dockerfile.slice(dockerfile.indexOf("# --- runtime"));
+  assert.ok(runtime.includes("COPY judge/system_one.py ./judge/"), "the judge script is in the runtime image");
   // The build stage holds uv; the runtime stage does not (issue #130 adds uv and uvx for the agents).
-  assert.ok(!dockerfile.slice(dockerfile.indexOf("# --- runtime")).includes("--from=uv "), "uv stays in the build stage");
+  assert.ok(!runtime.includes("--from=uv "), "uv stays in the build stage");
 });
