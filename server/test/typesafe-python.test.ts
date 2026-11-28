@@ -105,6 +105,8 @@ test("the Dockerfile builds the judge venv and names the same Python config.ts d
   // The runtime stage carries the script the server runs with that Python (ADR 0005).
   const runtime = dockerfile.slice(dockerfile.indexOf("# --- runtime"));
   assert.ok(runtime.includes("COPY judge/system_one.py ./judge/"), "the judge script is in the runtime image");
-  // The build stage holds uv; the runtime stage does not (issue #130 adds uv and uvx for the agents).
-  assert.ok(!runtime.includes("--from=uv "), "uv stays in the build stage");
+  // The runtime image carries the agents' uv and uvx (issue #130, `image-tools.test.ts`) beside the
+  // venv and the script, and names no UV_* setting that could point an agent's uv at this venv.
+  assert.ok(runtime.includes("COPY --from=uv /uv /uvx /usr/local/bin/"), "uv and uvx are on the agent's PATH");
+  assert.ok(!runtime.match(/\bUV_[A-Z_]+=/), "no UV_* setting reaches the agents' uv");
 });
