@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
 
-# uv at a pinned exact version (issue #126): the judge venv is built with it, at build time only.
+# uv at a pinned exact version: the judge venv is built with it (issue #126), and the same pinned
+# binaries ride into the runtime image for the agents (issue #130).
 ARG UV_VERSION=0.13.10
 
 # --- web UI ---------------------------------------------------------------------------------
@@ -32,8 +33,9 @@ RUN git init -q /src && cd /src \
  && mkdir -p /optional-skills && cp -r skills/typesafe-ai /optional-skills/
 
 # --- the Risk judge's Python venv (typesafe-sdk, locked) ------------------------------------
-# Built from the judge/ uv project with uv at a pinned exact version, at build time only: this uv
-# never reaches the runtime image. The venv is not a skills directory and is on no pi process's path.
+# Built from the judge/ uv project with uv at the pinned exact version. The venv is not a skills
+# directory and is on no pi process's path. The uv binary itself also goes to the runtime image, for
+# the agents (issue #130); these UV_* settings belong to this stage only.
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
 FROM node:24-bookworm-slim AS judge-venv
 COPY --from=uv /uv /usr/local/bin/uv
@@ -68,6 +70,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       > /etc/apt/sources.list.d/github-cli.list \
  && apt-get update && apt-get install -y --no-install-recommends gh \
  && rm -rf /var/lib/apt/lists/*
+
+# uv and uvx for the agents (issue #130): the same pinned binaries the judge venv was built with, on
+# the PATH beside apt's python3, python3-venv and python3-pip, which stay so a pip-based repo works.
+# Read-only to the node user, and no UV_* is set here: an agent's `uv sync` writes in its own worktree,
+# never in the judge's venv. `uv add` and `uv pip install` read as package installs to the approval
+# rules; `uvx`, `uv run --with`, `uv tool install` and `uv sync` are left as `npx` and `npm ci` are.
+COPY --from=uv /uv /uvx /usr/local/bin/
 
 RUN npm install -g --ignore-scripts "@earendil-works/pi-coding-agent@${PI_VERSION}"
 
