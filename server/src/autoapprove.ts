@@ -3,19 +3,26 @@ import type { Db } from "./db.ts";
 import { getSetting, putSetting } from "./db.ts";
 import { complete, listModelsAt, within } from "./llm.ts";
 import { GLOBAL_SCOPE, type SecretStore } from "./secrets.ts";
-import { callSystemOne, sdkBaseUrl, sdkUrlNote, type SystemOneAnswers, type SystemOneFailure } from "./jev.ts";
+import { callSystemOne, sdkBaseUrl, type SystemOneAnswers, type SystemOneFailure } from "./jev.ts";
 import { getModelSettings, LLM_KEY_ENV } from "./settings.ts";
 
 /**
- * Auto-approve (GLOSSARY.md, ADR 0002): a permission goes to the risk judge before the user. The
- * judge is one URL and a model; Save finds out which protocol the model speaks:
+ * Auto-approve (GLOSSARY.md, ADR 0002): a permission goes to the risk judge before the user. Two
+ * protocols answer:
  * - TypeSafe System One (Jev): atomic yes/no questions (Nouls) about the call, and the rule below
  *   turns their answers into safe / risky / dangerous (Jev judges, code rates: the TypeSafe skill);
  * - OpenAI-compatible chat (llama-swap, any local server): the model answers with one word.
- * A TypeSafe model list means System One. An OpenAI-shaped list (llama-swap) can hold either, so
- * Save asks the model one System One request — through the same Jev call module that judges a
- * Permission (issue #129), so Save proves the path real judging uses. A judge URL the SDK cannot
- * reach (no trailing `/v1`) is refused at Save.
+ *
+ * **The hosted Jev judge needs only an API key.** TypeSafe's own SDK defaults name the endpoint and
+ * the model, so `judge.baseUrl` and `judge.model` are overrides that are empty by default:
+ * `jevBaseUrl` and `jevModel` read the saved value, else `JEV_DEFAULT_BASE_URL` /
+ * `JEV_DEFAULT_MODEL`. For the hosted API, Save stores `systemone` and asks nothing — no model list,
+ * no protocol probe — because that API speaks System One and serves `jev-latest` by definition.
+ *
+ * An override that points elsewhere (a self-hosted System One server) is still discovered as before:
+ * a TypeSafe model list means System One, an OpenAI-shaped list (llama-swap) can hold either, so
+ * Save asks that model one System One request — through the same Jev call module that judges a
+ * Permission (issue #129), so Save proves the path real judging uses.
  * A safe rating answers Allow for that one call. Any other rating goes to the reviewer: a frontier
  * model (Claude or OpenAI) that allows the call, denies it with a reason the agent reads, or
  * escalates it to the user. A deny answers with the `{"wb": "deny"}` envelope the extension turns
@@ -40,6 +47,29 @@ export type ReviewerKey = { reviewerKey?: string; keyOrigin?: string };
 export type JudgeProtocol = "systemone" | "openai";
 /** Which judge the user picked: the Jev API, or a local model on the agent's own endpoint. */
 export type JudgeKind = "jev" | "local";
+
+/** TypeSafe's hosted System One API, and the model its docs name: the SDK's own `DEFAULT_BASE_URL`
+ * and `DEFAULT_MODEL`. An empty `judge.baseUrl` / `judge.model` means these, so a user who wants
+ * hosted Jev gives an API key and nothing else. The base URL is the API root: the SDK adds
+ * `/v1/systemone`, and `listJudgeModels` adds `/v1/models`. */
+export const JEV_DEFAULT_BASE_URL = "https://api.typesafe.ai";
+export const JEV_DEFAULT_MODEL = "jev-latest";
+
+/** The Jev judge's endpoint: the saved override, else TypeSafe's hosted API. */
+export const jevBaseUrl = (j: Pick<AutoApproveSettings["judge"], "baseUrl">) => j.baseUrl.trim() || JEV_DEFAULT_BASE_URL;
+/** The Jev judge's model: the saved override, else the model TypeSafe's docs name. */
+export const jevModel = (j: Pick<AutoApproveSettings["judge"], "model">) => j.model.trim() || JEV_DEFAULT_MODEL;
+
+/** Whether a judge URL is TypeSafe's hosted API, which needs no discovery at Save: it speaks System
+ * One and serves `jev-latest`. Only an override that points somewhere else is listed and probed. */
+function isHostedJev(baseUrl: string): boolean {
+  try {
+    return new URL(baseUrl).origin === new URL(JEV_DEFAULT_BASE_URL).origin;
+  } catch {
+    return false;
+  }
+}
+
 export type AutoApproveSettings = {
   enabled: boolean;
   judge: {
@@ -62,7 +92,8 @@ export type AutoApproveSettings = {
 
 const DEFAULTS: AutoApproveSettings = {
   enabled: false,
-  judge: { kind: "jev", baseUrl: "https://api.typesafe.ai/v1", model: "jev-latest", protocol: "systemone", yesAbove: 0.7, noBelow: 0.3 },
+  // Empty URL and model mean TypeSafe's hosted API and `jev-latest`: a fresh install needs only a key.
+  judge: { kind: "jev", baseUrl: "", model: "", protocol: "systemone", yesAbove: 0.7, noBelow: 0.3 },
   reviewer: { provider: "anthropic", baseUrl: "https://api.anthropic.com", model: "" },
 };
 
@@ -98,7 +129,7 @@ const pickJudge = (j: AutoApproveSettings["judge"]): AutoApproveSettings["judge"
 });
 
 /** The judge's name the transcript and the cards show: the model id, or the kind for a local judge. */
-export const judgeName = (j: AutoApproveSettings["judge"]) => (j.kind === "local" ? "local judge" : j.model);
+export const judgeName = (j: AutoApproveSettings["judge"]) => (j.kind === "local" ? "local judge" : jevModel(j));
 
 /** The endpoint and key of the agent's own model (llama-swap): where the "local" judge kind runs. */
 export function localJudge(db: Db, secrets: SecretStore): { baseUrl: string; apiKey?: string } {
@@ -137,8 +168,12 @@ export function saveAutoApproveSettings(db: Db, input: Partial<AutoApproveSettin
 
 function validateJudge(j: AutoApproveSettings["judge"]) {
   if (j.kind !== "jev" && j.kind !== "local") throw bad(`Unknown judge kind ${String(j.kind)}`);
-  httpUrl(j.baseUrl, "The judge URL must be an http:// or https:// URL");
-  if (typeof j.model !== "string" || !j.model.trim()) throw bad("Pick the judge model");
+  if (typeof j.baseUrl !== "string") throw bad("The judge URL must be an http:// or https:// URL");
+  // Both overrides may be empty: the Jev judge then uses TypeSafe's hosted API and `jev-latest`.
+  if (j.baseUrl.trim()) httpUrl(j.baseUrl, "The judge URL must be an http:// or https:// URL");
+  if (typeof j.model !== "string") throw bad("Pick the judge model");
+  // A local judge runs a model id on the agent's own endpoint, so it has no default to fall back on.
+  if (j.kind === "local" && !j.model.trim()) throw bad("Pick the judge model");
   if (j.protocol !== "systemone" && j.protocol !== "openai") throw bad(`Unknown judge protocol ${String(j.protocol)}`);
   const ok = (x: unknown) => typeof x === "number" && x > 0 && x < 1;
   if (!ok(j.noBelow) || !ok(j.yesAbove) || !(j.noBelow < j.yesAbove)) {
@@ -159,8 +194,9 @@ function validateReviewer(r: AutoApproveSettings["reviewer"]) {
  * the switch can always be turned off, even while the judge is down. When no reviewer URL is
  * given and the provider changes, the provider's public API is stored for it.
  * The "local" kind runs on the agent's own endpoint (the model settings' base URL and LLM key);
- * Save lists that endpoint's models instead. For the Jev kind, Save also refuses a URL the TypeSafe
- * SDK cannot reach — the SDK calls `<url>/v1/systemone`, so the URL must end in `/v1`.
+ * Save lists that endpoint's models instead. The hosted Jev API is not asked at all: it speaks
+ * System One and serves `jev-latest`, so an empty override (or TypeSafe's own URL) saves with no
+ * network call, and a key alone is a working judge.
  */
 export async function configureAutoApprove(db: Db, secrets: SecretStore, input: Partial<AutoApproveSettings>) {
   const saved = getAutoApproveSettings(db).judge;
@@ -183,14 +219,15 @@ export async function configureAutoApprove(db: Db, secrets: SecretStore, input: 
   }
   const judge = pickJudge({ ...saved, ...inJ, kind, protocol: "systemone" });
   validateJudge(judge);
-  // Every System One call goes through the SDK, and the SDK calls `<base>/v1/systemone`. A URL it
-  // cannot reach is refused here, so a saved one never posts somewhere else than it judged (issue #129).
-  const base = sdkBaseUrl(judge.baseUrl);
-  if (!base) throw bad(`Can't save the judge at ${judge.baseUrl}: ${sdkUrlNote(judge.baseUrl)}`);
+  const url = jevBaseUrl(judge);
+  // TypeSafe's hosted API needs no discovery, so an API key on its own is enough to Save: it speaks
+  // System One, and an empty model override is `jev-latest`, which it serves.
+  if (isHostedJev(url)) return saveAutoApproveSettings(db, { ...input, judge: { ...judge, protocol: "systemone" } });
   const token = savedJudgeToken(secrets);
-  const listed = await listJudgeModels(judge.baseUrl, token);
-  if (!listed.models.includes(judge.model)) throw bad(`${judge.model} is not served at ${judge.baseUrl} (it serves: ${listed.models.join(", ") || "nothing"})`);
-  const protocol = listed.protocol === "systemone" ? "systemone" : await speaksSystemOne(judge, token, base);
+  const listed = await listJudgeModels(url, token);
+  const model = jevModel(judge);
+  if (!listed.models.includes(model)) throw bad(`${model} is not served at ${url} (it serves: ${listed.models.join(", ") || "nothing"})`);
+  const protocol = listed.protocol === "systemone" ? "systemone" : await speaksSystemOne(judge, token);
   return saveAutoApproveSettings(db, { ...input, judge: { ...judge, protocol } });
 }
 
@@ -200,11 +237,12 @@ export async function configureAutoApprove(db: Db, secrets: SecretStore, input: 
  * real judging uses. An answer means System One, a 404 or 501 means chat; anything else refuses Save
  * with the reason, in the words a judge failure uses (`jevFailureNote`).
  */
-async function speaksSystemOne(j: AutoApproveSettings["judge"], saved: JudgeToken, base: string): Promise<JudgeProtocol> {
+async function speaksSystemOne(j: AutoApproveSettings["judge"], saved: JudgeToken): Promise<JudgeProtocol> {
+  const url = jevBaseUrl(j);
   const call = await callSystemOne({
-    baseUrl: base,
-    apiKey: tokenFor(j.baseUrl, saved),
-    model: j.model,
+    baseUrl: sdkBaseUrl(url),
+    apiKey: tokenFor(url, saved),
+    model: jevModel(j),
     state: stateOf(HARMLESS),
     questions: QUESTIONS,
     timeoutMs: config.autoApproveTimeoutMs,
@@ -212,21 +250,22 @@ async function speaksSystemOne(j: AutoApproveSettings["judge"], saved: JudgeToke
   // The model doesn't serve System One: llama.cpp answers 404, vLLM-style servers 501. Neither is a
   // passing failure, so the script answers it without a retry.
   if (!call.ok && call.failure.kind === "http" && (call.failure.status === 404 || call.failure.status === 501)) return "openai";
-  if (!call.ok) throw bad(`Can't tell whether ${j.model} speaks System One: ${jevFailureNote(call.failure)}`);
-  if (!readAnswers(call.result.answers)) throw bad(`Can't tell whether ${j.model} speaks System One: ${UNREADABLE}`);
+  if (!call.ok) throw bad(`Can't tell whether ${jevModel(j)} speaks System One: ${jevFailureNote(call.failure)}`);
+  if (!readAnswers(call.result.answers)) throw bad(`Can't tell whether ${jevModel(j)} speaks System One: ${UNREADABLE}`);
   return "systemone";
 }
 
 /** Settings → List models: the given URL's list, or the saved judge's when none is given. */
 export function listModelsFor(db: Db, secrets: SecretStore, baseUrl: unknown) {
-  const url = typeof baseUrl === "string" && baseUrl.trim() ? baseUrl.trim() : getAutoApproveSettings(db).judge.baseUrl;
+  const url = typeof baseUrl === "string" && baseUrl.trim() ? baseUrl.trim() : jevBaseUrl(getAutoApproveSettings(db).judge);
   httpUrl(url, "The judge URL must be an http:// or https:// URL");
   return listJudgeModels(url, savedJudgeToken(secrets));
 }
 
-/** `GET <url>/models`: TypeSafe answers `{ models: [{ name }] }`, an OpenAI-compatible server `{ data: [{ id }] }`. */
+/** `GET <root>/v1/models`, the root read off the saved URL by `sdkBaseUrl` so both forms of it reach
+ * the same place: TypeSafe answers `{ models: [{ name }] }`, an OpenAI-compatible server `{ data: [{ id }] }`. */
 export async function listJudgeModels(baseUrl: string, saved: JudgeToken): Promise<{ protocol: JudgeProtocol; models: string[] }> {
-  const url = `${baseUrl.replace(/\/+$/, "")}/models`;
+  const url = `${sdkBaseUrl(baseUrl)}/v1/models`;
   let res: Response;
   let body: any;
   try {
@@ -262,8 +301,11 @@ export function saveAutoApproveKey(secrets: SecretStore, body: { key?: unknown; 
       return secrets.delete(AUTO_APPROVE_SCOPE, SECRET_NAMES.tokenOrigin);
     }
     if (typeof body.value !== "string" || !body.value.trim()) throw bad("Value is empty");
+    // No URL, or an empty one, means TypeSafe's hosted API: the key is bound to that origin, so the
+    // Jev judge works with a key and nothing else.
+    const given = body.baseUrl === undefined || (typeof body.baseUrl === "string" && !body.baseUrl.trim()) ? JEV_DEFAULT_BASE_URL : body.baseUrl;
     // Check both values before writing either: a half-saved token could go to the old host.
-    const origin = httpUrl(body.baseUrl, "Say which judge URL (http:// or https://) the token is for").origin;
+    const origin = httpUrl(given, "Say which judge URL (http:// or https://) the token is for").origin;
     secrets.setAll(AUTO_APPROVE_SCOPE, [
       [SECRET_NAMES.judgeToken, body.value.trim()],
       [SECRET_NAMES.tokenOrigin, origin],
@@ -388,11 +430,12 @@ export async function judgePermission(p: Permission, settings: AutoApproveSettin
   const j = settings.judge;
   const by = judgeName(j);
   if (j.kind === "local" || j.protocol === "openai") {
-    const ep = j.kind === "local" && local ? { url: local.baseUrl, key: local.apiKey } : { url: j.baseUrl, key: tokenFor(j.baseUrl, saved) };
+    const jev = jevBaseUrl(j);
+    const ep = j.kind === "local" && local ? { url: local.baseUrl, key: local.apiKey } : { url: jev, key: tokenFor(jev, saved) };
     let reply: string;
     try {
       const call = { maxTokens: 1024, timeoutMs: config.autoApproveTimeoutMs, temperature: 0, signal: cancel };
-      reply = await complete({ baseUrl: ep.url, modelId: j.model }, ep.key, CHAT_PROMPT, JSON.stringify(stateOf(p), null, 2), call);
+      reply = await complete({ baseUrl: ep.url, modelId: j.kind === "local" ? j.model : jevModel(j) }, ep.key, CHAT_PROMPT, JSON.stringify(stateOf(p), null, 2), call);
     } catch (err) {
       const { status, body } = err as { status?: number; body?: string };
       return { outcome: "failed", by, note: `${by} failed: ${status ? `HTTP ${status}${serverSays(body ?? "")}` : why(err)}` };
@@ -403,12 +446,10 @@ export async function judgePermission(p: Permission, settings: AutoApproveSettin
     return { outcome: "user", by, rating: word, detail: word.toUpperCase(), note: `${by} rated this ${word}.` };
   }
 
-  const token = tokenFor(j.baseUrl, saved);
-  // Jev is asked through TypeSafe's own SDK, in one subprocess (ADR 0005). The SDK takes the base
-  // URL without the `/v1` the user typed and adds `/v1/systemone` itself.
-  const base = sdkBaseUrl(j.baseUrl);
-  if (!base) return { outcome: "failed", by, note: `${by} failed: ${sdkUrlNote(j.baseUrl)}` };
-  const call = await callSystemOne({ baseUrl: base, apiKey: token, model: j.model, state: stateOf(p), questions: QUESTIONS, timeoutMs: config.autoApproveTimeoutMs }, cancel);
+  // Jev is asked through TypeSafe's own SDK, in one subprocess (ADR 0005). An empty override is
+  // TypeSafe's hosted API and `jev-latest`; the SDK is given the API root and adds `/v1/systemone`.
+  const url = jevBaseUrl(j);
+  const call = await callSystemOne({ baseUrl: sdkBaseUrl(url), apiKey: tokenFor(url, saved), model: jevModel(j), state: stateOf(p), questions: QUESTIONS, timeoutMs: config.autoApproveTimeoutMs }, cancel);
   if (!call.ok) return { outcome: "failed", by, note: `${by} failed: ${jevFailureNote(call.failure)}` };
   const answers = readAnswers(call.result.answers);
   if (!answers) return { outcome: "failed", by, note: `${by} failed: ${UNREADABLE}` };

@@ -29,6 +29,8 @@ export const waitingOn = (s: { pending: UiRequest[] }) => s.pending.filter(waits
 
 export type AutoApproveSettings = {
   enabled: boolean;
+  /** `baseUrl` and `model` are overrides: empty means TypeSafe's hosted API and `jev-latest`, so the
+   * Jev judge needs only an API key. See `JEV_DEFAULT_BASE_URL` / `JEV_DEFAULT_MODEL` below. */
   judge: { kind: JudgeKind; baseUrl: string; model: string; protocol: JudgeProtocol; yesAbove: number; noBelow: number };
   reviewer: ReviewerSettings;
   /** Whether the write-only keys are set (their values never come back), and the judge host it is bound to. */
@@ -51,6 +53,12 @@ export type JudgeModels = { protocol: JudgeProtocol; models: string[] };
 
 /** Which risk judge: the Jev API, or a local model on the agent's own endpoint. */
 export type JudgeKind = "jev" | "local";
+
+/** What an empty judge URL and an empty judge model mean: TypeSafe's hosted System One API and the
+ * model its docs name. The same two values the server's `autoapprove.ts` keeps; here they are the
+ * placeholders the Advanced fields show, so the form states what it will use when they stay empty. */
+export const JEV_DEFAULT_BASE_URL = "https://api.typesafe.ai";
+export const JEV_DEFAULT_MODEL = "jev-latest";
 
 export type SessionSummary = {
   id: string;

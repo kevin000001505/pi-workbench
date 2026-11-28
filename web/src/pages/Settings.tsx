@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { api } from "../api.ts";
 import { notificationsEnabled, setNotifications, useStore } from "../store.tsx";
 import type { ApprovalRule, ApprovalSettings, AutoApproveSettings, JudgeKind, JudgeModels, JudgeProtocol, ModelSettings, PipelineSettings, ProbeResult, ReviewerProvider, ReviewerSettings } from "../types.ts";
-import { REVIEWER_DEFAULT_URL } from "../types.ts";
+import { JEV_DEFAULT_BASE_URL, JEV_DEFAULT_MODEL, REVIEWER_DEFAULT_URL } from "../types.ts";
 import { PageHeader, Spinner } from "../ui.tsx";
 
 const THINKING_FORMATS = ["", "qwen-chat-template", "qwen", "chat-template", "openai", "deepseek"];
@@ -241,7 +241,9 @@ function AutoApproveForm() {
     }
   };
   useEffect(() => {
-    if (a && a.judge.kind === "jev") void listModels(a.judge.baseUrl);
+    // Only an override is listed: the hosted API needs no model list, so a plain key setup makes no
+    // network call when Settings opens.
+    if (a && a.judge.kind === "jev" && a.judge.baseUrl.trim()) void listModels(a.judge.baseUrl);
     // List once on load; afterwards on demand.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [a === null]);
@@ -278,8 +280,8 @@ function AutoApproveForm() {
       // Keep the judge being edited: the token was bound to its URL, which Save still has to store.
       setA({ ...view, enabled: a.enabled, judge: a.judge });
       setToken("");
-      toast(value ? "Judge token saved." : "Judge token removed.");
-      void listModels(a.judge.baseUrl);
+      toast(value ? "API key saved." : "API key removed.");
+      if (a.judge.baseUrl.trim()) void listModels(a.judge.baseUrl);
     } catch (err) {
       toast((err as Error).message, "error");
     }
@@ -356,38 +358,7 @@ function AutoApproveForm() {
       {a.judge.kind === "jev" ? (
         <>
           <label>
-            Risk judge URL
-            <div className="row gap">
-              <input
-                className="input mono grow"
-                value={a.judge.baseUrl}
-                placeholder="https://api.typesafe.ai/v1 or http://llama-swap:8080/v1"
-                onChange={(e) => setJudge({ baseUrl: e.target.value })}
-              />
-              <button type="button" className="btn btn-sm" onClick={() => listModels(a.judge.baseUrl)}>
-                List models
-              </button>
-            </div>
-            {typeof list === "string" && <span className={`small ${list.endsWith("…") ? "muted" : "text-error"}`}>{list}</span>}
-            {listed && <span className="muted small">{PROTOCOL_LABEL[listed.protocol]}</span>}
-          </label>
-          <label>
-            Model
-            {listed && listed.models.length > 0 ? (
-              <select className="input mono" value={a.judge.model} onChange={(e) => setJudge({ model: e.target.value })}>
-                {!listed.models.includes(a.judge.model) && <option value={a.judge.model}>{a.judge.model} (not served here)</option>}
-                {listed.models.map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <input className="input mono" value={a.judge.model} onChange={(e) => setJudge({ model: e.target.value })} />
-            )}
-          </label>
-          <label>
-            Token{" "}
+            API key{" "}
             {!a.keys.judgeToken ? (
               <span className="tag">not set</span>
             ) : a.keys.tokenOrigin ? (
@@ -400,12 +371,12 @@ function AutoApproveForm() {
                 className="input mono grow"
                 type="password"
                 autoComplete="off"
-                placeholder={a.keys.judgeToken ? "Enter a new token to replace it" : "TypeSafe API key; leave empty for a local server"}
+                placeholder={a.keys.judgeToken ? "Enter a new key to replace it" : "TypeSafe API key; leave empty for a keyless local server"}
                 value={token}
                 onChange={(e) => setToken(e.target.value)}
               />
               <button type="button" className="btn btn-sm" disabled={!token.trim()} onClick={() => saveToken(token.trim())}>
-                Save token
+                Save key
               </button>
               {a.keys.judgeToken && (
                 <button type="button" className="btn btn-sm btn-ghost" onClick={() => saveToken(null)}>
@@ -414,9 +385,55 @@ function AutoApproveForm() {
               )}
             </div>
             <span className="muted small">
+              This is all the hosted Jev judge needs: the key goes to {JEV_DEFAULT_BASE_URL}, which answers as {JEV_DEFAULT_MODEL}.
               Stored encrypted and never shown again. It is sent only to the host it was saved for, and never given to the agent.
             </span>
           </label>
+          <details>
+            <summary className="muted small">Advanced: a different model, or a self-hosted System One endpoint</summary>
+            <label>
+              Risk judge URL
+              <div className="row gap">
+                <input
+                  className="input mono grow"
+                  value={a.judge.baseUrl}
+                  placeholder={`${JEV_DEFAULT_BASE_URL} (empty) or http://llama-swap:8080`}
+                  onChange={(e) => setJudge({ baseUrl: e.target.value })}
+                />
+                <button type="button" className="btn btn-sm" onClick={() => listModels(a.judge.baseUrl || JEV_DEFAULT_BASE_URL)}>
+                  List models
+                </button>
+              </div>
+              {typeof list === "string" && <span className={`small ${list.endsWith("…") ? "muted" : "text-error"}`}>{list}</span>}
+              {listed && <span className="muted small">{PROTOCOL_LABEL[listed.protocol]}</span>}
+              <span className="muted small">
+                Leave it empty for TypeSafe’s hosted API, which Save stores with no model list and no protocol check. A URL that
+                points anywhere else is listed and asked which protocol it speaks, as before.
+              </span>
+            </label>
+            <label>
+              Model
+              {listed && listed.models.length > 0 ? (
+                <select className="input mono" value={a.judge.model} onChange={(e) => setJudge({ model: e.target.value })}>
+                  {!listed.models.includes(a.judge.model) && (
+                    <option value={a.judge.model}>{a.judge.model || JEV_DEFAULT_MODEL} (not served here)</option>
+                  )}
+                  {listed.models.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  className="input mono"
+                  value={a.judge.model}
+                  placeholder={JEV_DEFAULT_MODEL}
+                  onChange={(e) => setJudge({ model: e.target.value })}
+                />
+              )}
+            </label>
+          </details>
         </>
       ) : (
         <label>
@@ -442,8 +459,9 @@ function AutoApproveForm() {
             <input className="input mono" type="number" min={0.01} max={0.99} step={0.01} value={a.judge.noBelow} onChange={(e) => setJudge({ noBelow: Number(e.target.value) })} />
           </label>
           <span className="muted small grow">
-            Jev answers four yes/no questions. A call is safe only when “deletes data”, “reaches outside” and “hard to undo” are all
-            below the no cut-off, and “fits the task” is above the yes cut-off.
+            Jev answers four yes/no questions. A call is safe only when “deletes data” and “hard to undo” are both below the no
+            cut-off and “fits the task” is above the yes cut-off. “Reaches outside” alone does not block safe; with a hard-to-undo
+            effect it makes the call dangerous.
           </span>
         </div>
       )}
