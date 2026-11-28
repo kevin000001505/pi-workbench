@@ -3,6 +3,7 @@ import type { Db } from "./db.ts";
 import { getSetting, putSetting } from "./db.ts";
 import { complete, listModelsAt, within } from "./llm.ts";
 import { GLOBAL_SCOPE, type SecretStore } from "./secrets.ts";
+import { callSystemOne, sdkBaseUrl, sdkUrlNote, type SystemOneAnswers, type SystemOneFailure } from "./jev.ts";
 import { getModelSettings, LLM_KEY_ENV } from "./settings.ts";
 
 /**
@@ -12,7 +13,9 @@ import { getModelSettings, LLM_KEY_ENV } from "./settings.ts";
  *   turns their answers into safe / risky / dangerous (Jev judges, code rates: the TypeSafe skill);
  * - OpenAI-compatible chat (llama-swap, any local server): the model answers with one word.
  * A TypeSafe model list means System One. An OpenAI-shaped list (llama-swap) can hold either, so
- * Save asks the model one System One request.
+ * Save asks the model one System One request — through the same Jev call module that judges a
+ * Permission (issue #129), so Save proves the path real judging uses. A judge URL the SDK cannot
+ * reach (no trailing `/v1`) is refused at Save.
  * A safe rating answers Allow for that one call. Any other rating goes to the reviewer: a frontier
  * model (Claude or OpenAI) that allows the call, denies it with a reason the agent reads, or
  * escalates it to the user. A deny answers with the `{"wb": "deny"}` envelope the extension turns
@@ -156,7 +159,8 @@ function validateReviewer(r: AutoApproveSettings["reviewer"]) {
  * the switch can always be turned off, even while the judge is down. When no reviewer URL is
  * given and the provider changes, the provider's public API is stored for it.
  * The "local" kind runs on the agent's own endpoint (the model settings' base URL and LLM key);
- * Save lists that endpoint's models instead.
+ * Save lists that endpoint's models instead. For the Jev kind, Save also refuses a URL the TypeSafe
+ * SDK cannot reach — the SDK calls `<url>/v1/systemone`, so the URL must end in `/v1`.
  */
 export async function configureAutoApprove(db: Db, secrets: SecretStore, input: Partial<AutoApproveSettings>) {
   const saved = getAutoApproveSettings(db).judge;
@@ -179,38 +183,39 @@ export async function configureAutoApprove(db: Db, secrets: SecretStore, input: 
   }
   const judge = pickJudge({ ...saved, ...inJ, kind, protocol: "systemone" });
   validateJudge(judge);
+  // Every System One call goes through the SDK, and the SDK calls `<base>/v1/systemone`. A URL it
+  // cannot reach is refused here, so a saved one never posts somewhere else than it judged (issue #129).
+  const base = sdkBaseUrl(judge.baseUrl);
+  if (!base) throw bad(`Can't save the judge at ${judge.baseUrl}: ${sdkUrlNote(judge.baseUrl)}`);
   const token = savedJudgeToken(secrets);
   const listed = await listJudgeModels(judge.baseUrl, token);
   if (!listed.models.includes(judge.model)) throw bad(`${judge.model} is not served at ${judge.baseUrl} (it serves: ${listed.models.join(", ") || "nothing"})`);
-  const protocol = listed.protocol === "systemone" ? "systemone" : await speaksSystemOne(judge, token);
+  const protocol = listed.protocol === "systemone" ? "systemone" : await speaksSystemOne(judge, token, base);
   return saveAutoApproveSettings(db, { ...input, judge: { ...judge, protocol } });
 }
 
 /**
- * An OpenAI-shaped list (llama-swap) can also hold System One models, so ask the model one Noul.
- * An answer means System One, a 404 or 501 means chat; anything else refuses Save with the reason.
+ * An OpenAI-shaped list (llama-swap) can also hold System One models, so ask the model one Noul —
+ * through the same Jev call module that judges a Permission (issue #129), so Save proves the path
+ * real judging uses. An answer means System One, a 404 or 501 means chat; anything else refuses Save
+ * with the reason, in the words a judge failure uses (`jevFailureNote`).
  */
-async function speaksSystemOne(j: AutoApproveSettings["judge"], saved: JudgeToken): Promise<JudgeProtocol> {
-  const url = `${j.baseUrl.replace(/\/+$/, "")}/systemone`;
-  let res: Response;
-  let text: string;
-  try {
-    res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...authHeaders(tokenFor(url, saved)) },
-      body: JSON.stringify({ model: j.model, state: stateOf(HARMLESS), questions: QUESTIONS }),
-      signal: AbortSignal.timeout(config.autoApproveTimeoutMs),
-    });
-    text = await res.text();
-  } catch (err) {
-    throw bad(`Can't tell whether ${j.model} speaks System One: ${why(err)}`);
-  }
-  // The server doesn't serve the path: llama.cpp answers 404, vLLM-style servers 501.
-  if (res.status === 404 || res.status === 501) return "openai";
-  if (res.ok && readNouls(text)) return "systemone";
-  throw bad(`Can't tell whether ${j.model} speaks System One: HTTP ${res.status}${serverSays(text)}`);
+async function speaksSystemOne(j: AutoApproveSettings["judge"], saved: JudgeToken, base: string): Promise<JudgeProtocol> {
+  const call = await callSystemOne({
+    baseUrl: base,
+    apiKey: tokenFor(j.baseUrl, saved),
+    model: j.model,
+    state: stateOf(HARMLESS),
+    questions: QUESTIONS,
+    timeoutMs: config.autoApproveTimeoutMs,
+  });
+  // The model doesn't serve System One: llama.cpp answers 404, vLLM-style servers 501. Neither is a
+  // passing failure, so the script answers it without a retry.
+  if (!call.ok && call.failure.kind === "http" && (call.failure.status === 404 || call.failure.status === 501)) return "openai";
+  if (!call.ok) throw bad(`Can't tell whether ${j.model} speaks System One: ${jevFailureNote(call.failure)}`);
+  if (!readAnswers(call.result.answers)) throw bad(`Can't tell whether ${j.model} speaks System One: ${UNREADABLE}`);
+  return "systemone";
 }
-
 
 /** Settings → List models: the given URL's list, or the saved judge's when none is given. */
 export function listModelsFor(db: Db, secrets: SecretStore, baseUrl: unknown) {
@@ -399,41 +404,42 @@ export async function judgePermission(p: Permission, settings: AutoApproveSettin
   }
 
   const token = tokenFor(j.baseUrl, saved);
-  let res: Response;
-  let text: string;
-  try {
-    res = await fetch(`${j.baseUrl.replace(/\/+$/, "")}/systemone`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...authHeaders(token) },
-      body: JSON.stringify({ model: j.model, state: stateOf(p), questions: QUESTIONS }),
-      signal: within(config.autoApproveTimeoutMs, cancel),
-    });
-    text = await res.text();
-  } catch (err) {
-    return { outcome: "failed", by, note: `${by} failed: ${why(err)}` };
-  }
-  if (!res.ok) return { outcome: "failed", by, note: `${by} failed: HTTP ${res.status}${serverSays(text)}` };
-  const answers = readNouls(text);
-  if (!answers) return { outcome: "failed", by, note: `${by} failed: the answer was unreadable (expected a probability from 0 to 1 for each question)` };
+  // Jev is asked through TypeSafe's own SDK, in one subprocess (ADR 0005). The SDK takes the base
+  // URL without the `/v1` the user typed and adds `/v1/systemone` itself.
+  const base = sdkBaseUrl(j.baseUrl);
+  if (!base) return { outcome: "failed", by, note: `${by} failed: ${sdkUrlNote(j.baseUrl)}` };
+  const call = await callSystemOne({ baseUrl: base, apiKey: token, model: j.model, state: stateOf(p), questions: QUESTIONS, timeoutMs: config.autoApproveTimeoutMs }, cancel);
+  if (!call.ok) return { outcome: "failed", by, note: `${by} failed: ${jevFailureNote(call.failure)}` };
+  const answers = readAnswers(call.result.answers);
+  if (!answers) return { outcome: "failed", by, note: `${by} failed: ${UNREADABLE}` };
   const detail = (Object.keys(QUESTIONS) as (keyof Answers)[]).map((k) => `${k} ${answers[k].toFixed(2)}`).join(" · ");
   const level = rate(answers, j);
   if (level === "safe") return { outcome: "allow", by, detail };
   return { outcome: "user", by, rating: level, detail, note: `${by} rated this ${level}: ${detail}.` };
 }
 
-function readNouls(text: string): Answers | undefined {
-  try {
-    const answers = JSON.parse(text)?.answers;
-    const out = {} as Answers;
-    for (const k of Object.keys(QUESTIONS) as (keyof Answers)[]) {
-      const p = answers?.[k]?.noul;
-      if (typeof p !== "number" || !(p >= 0 && p <= 1)) return undefined;
-      out[k] = p;
-    }
-    return out;
-  } catch {
-    return undefined;
+/** The Jev call's answers, in the order the judge rates them. Nothing when one is not a probability. */
+function readAnswers(answers: SystemOneAnswers | undefined): Answers | undefined {
+  if (!answers || typeof answers !== "object") return undefined;
+  const out = {} as Answers;
+  for (const k of Object.keys(QUESTIONS) as (keyof Answers)[]) {
+    const p = (answers as any)[k]?.noul;
+    if (typeof p !== "number" || !(p >= 0 && p <= 1)) return undefined;
+    out[k] = p;
   }
+  return out;
+}
+
+/** The answer that carried no probability for a question. */
+const UNREADABLE = "the answer was unreadable (expected a probability from 0 to 1 for each question)";
+
+/** Why the Jev call failed, in the words of a note: an HTTP status with TypeSafe's own reason, no
+ * answer in time, a connection that refused, or the SDK that is not installed. Never a raw body. */
+function jevFailureNote(f: SystemOneFailure): string {
+  if (f.kind === "timeout") return `no answer within ${Math.round(config.autoApproveTimeoutMs / 1000)} s`;
+  if (f.kind === "aborted") return "the judge call was cancelled";
+  if (f.kind === "http") return typeof f.status === "number" && f.status >= 300 ? `HTTP ${f.status}${serverSays(f.detail ?? "")}` : UNREADABLE;
+  return f.message || UNREADABLE;
 }
 
 /** The reply must be the one word (markdown or a full stop around it is fine); a hedge is no answer. */

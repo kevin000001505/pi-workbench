@@ -1,5 +1,9 @@
 # syntax=docker/dockerfile:1
 
+# uv at a pinned exact version: the judge venv is built with it (issue #126), and the same pinned
+# binaries ride into the runtime image for the agents (issue #130).
+ARG UV_VERSION=0.13.10
+
 # --- web UI ---------------------------------------------------------------------------------
 FROM node:24-bookworm-slim AS web
 WORKDIR /app/web
@@ -28,6 +32,29 @@ RUN git init -q /src && cd /src \
  && git fetch -q --depth 1 origin "$TYPESAFE_SKILLS_REF" && git checkout -q FETCH_HEAD \
  && mkdir -p /optional-skills && cp -r skills/typesafe-ai /optional-skills/
 
+# --- the Risk judge's Python venv (typesafe-sdk, locked) ------------------------------------
+# Built from the judge/ uv project with uv at the pinned exact version. The venv is not a skills
+# directory and is on no pi process's path. The uv binary itself also goes to the runtime image, for
+# the agents (issue #130); these UV_* settings belong to this stage only.
+FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
+FROM node:24-bookworm-slim AS judge-venv
+COPY --from=uv /uv /usr/local/bin/uv
+# The same interpreter the runtime image gets from apt (Debian bookworm's python3, 3.11): the venv's
+# bin/python points at /usr/bin/python3, so it resolves in the runtime image too.
+RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates && rm -rf /var/lib/apt/lists/*
+# The system interpreter only, and copies instead of cache hardlinks: the venv must be a tree to copy.
+ENV UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_PYTHON_PREFERENCE=only-system \
+    UV_PROJECT_ENVIRONMENT=/opt/workbench/judge-venv
+WORKDIR /judge
+COPY judge/pyproject.toml judge/uv.lock ./
+# --locked installs exactly what uv.lock pins, with its hashes; --no-dev keeps dev groups out.
+# Built as root, and stripped of group/other write: the node user and the agents can read it, not change it.
+RUN uv sync --locked --no-dev \
+ && chmod -R go-w /opt/workbench/judge-venv \
+ && /opt/workbench/judge-venv/bin/python -I -c "import typesafe_sdk"
+
 # --- runtime --------------------------------------------------------------------------------
 FROM node:24-bookworm-slim
 ARG PI_VERSION=1.4.0
@@ -43,6 +70,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       > /etc/apt/sources.list.d/github-cli.list \
  && apt-get update && apt-get install -y --no-install-recommends gh \
  && rm -rf /var/lib/apt/lists/*
+
+# uv and uvx for the agents (issue #130): the same pinned binaries the judge venv was built with, on
+# the PATH beside apt's python3, python3-venv and python3-pip, which stay so a pip-based repo works.
+# Read-only to the node user, and no UV_* is set here: an agent's `uv sync` writes in its own worktree,
+# never in the judge's venv. `uv add` and `uv pip install` read as package installs to the approval
+# rules; `uvx`, `uv run --with`, `uv tool install` and `uv sync` are left as `npx` and `npm ci` are.
+COPY --from=uv /uv /uvx /usr/local/bin/
 
 RUN npm install -g --ignore-scripts "@earendil-works/pi-coding-agent@${PI_VERSION}"
 
@@ -63,6 +97,11 @@ COPY --from=skills /skills /opt/workbench/skills
 # Workbench-bundled skills (asd-ste100, resolving-merge-conflicts), merged into the same dir pi scans.
 COPY skills/ /opt/workbench/skills/
 COPY --from=typesafe-skill /optional-skills /opt/workbench/optional-skills
+# The Risk judge's venv, owned by root and read-only to the node user (issue #126). The server runs
+# its Python in isolated mode with the judge script below, one subprocess per Jev call (ADR 0005).
+COPY --from=judge-venv /opt/workbench/judge-venv /opt/workbench/judge-venv
+# The judge script the server runs (server/src/jev.ts names it beside the venv's Python).
+COPY judge/system_one.py ./judge/
 
 RUN mkdir -p /data && chown node:node /data
 USER node
@@ -72,7 +111,8 @@ ENV NODE_ENV=production \
     SKILLS_DIR=/opt/workbench/skills \
     OPTIONAL_SKILLS_DIR=/opt/workbench/optional-skills \
     PI_EXTENSION=/app/pi-extension/workbench.ts \
-    WEB_DIR=/app/web/dist
+    WEB_DIR=/app/web/dist \
+    TYPESAFE_PYTHON=/opt/workbench/judge-venv/bin/python
 VOLUME ["/data"]
 EXPOSE 8787
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \

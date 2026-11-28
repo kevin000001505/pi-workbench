@@ -78,7 +78,10 @@ test("default approval rules match risky commands and spare ordinary ones", () =
   assert.deepEqual(hit("cat /etc/ssh/ssh_config"), []);
   assert.deepEqual(hit("npm install left-pad"), ["pkg"]);
   assert.deepEqual(hit("pip install requests"), ["pkg"]);
-  for (const ok of ["npm test", "git status", "git commit -m 'x'", "rm file.txt", "ls -la", "npm run build", "echo ghost"]) {
+  // uv is gated as npm is (issue #130): the installs read as package installs, the rest as npx and npm ci are.
+  assert.deepEqual(hit("uv add httpx"), ["pkg"]);
+  assert.deepEqual(hit("uv pip install httpx"), ["pkg"]);
+  for (const ok of ["npm test", "git status", "git commit -m 'x'", "rm file.txt", "ls -la", "npm run build", "echo ghost", "npm ci", "npx ruff .", "uv sync", "uvx ruff .", "uv run --with ruff ruff .", "uv tool install ruff"]) {
     assert.deepEqual(hit(ok), [], ok);
   }
 });
