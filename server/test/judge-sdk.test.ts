@@ -14,7 +14,7 @@ import path from "node:path";
 import { after, before, test } from "node:test";
 import { DANGEROUS, RISKY, SAFE, startMockJudge } from "./mock-judge.ts";
 import { typesafeSdkSkip } from "./typesafe-python.ts";
-import { configureAutoApprove, getAutoApproveSettings, judgePermission, listModelsFor, saveAutoApproveKey, savedJudgeToken, testJudge } from "../src/autoapprove.ts";
+import { configureAutoApprove, getAutoApproveSettings, JEV_DEFAULT_BASE_URL, JEV_DEFAULT_MODEL, jevBaseUrl, jevModel, judgeName, judgePermission, listModelsFor, saveAutoApproveKey, savedJudgeToken, testJudge } from "../src/autoapprove.ts";
 import { callSystemOne, judgeChildEnv, KILL_GRACE_MS } from "../src/jev.ts";
 import { config } from "../src/config.ts";
 import { openDb } from "../src/db.ts";
@@ -49,9 +49,6 @@ async function waitFor<T>(fn: () => T | undefined | false, ms = 20_000): Promise
     await new Promise((r) => setTimeout(r, 25));
   }
 }
-
-/** How a System One URL the SDK cannot reach is refused, in the same words on the card and on Save. */
-const sdkUrlRefusal = /the TypeSafe SDK calls \S+\/v1\/systemone; give the URL that ends in \/v1/;
 
 /** Ask Jev with a chosen judge time limit, so a retried or timed-out call costs a second, not the default 60. */
 async function withJudgeLimit<T>(ms: number, fn: () => Promise<T>): Promise<T> {
@@ -471,18 +468,16 @@ test("a System One judge whose Python has no SDK is a failed verdict that names 
   }
 });
 
-test("a saved System One judge URL that does not end in /v1 is a failed verdict naming the fix", { skip }, async () => {
-  const url = jev.url.replace(/\/v1$/, "");
-  const from = jev.requests.length;
-  const v = await judgePermission(PERM, settings(url), saved);
-  assert.equal(v.outcome, "failed");
-  assert.match(v.note, sdkUrlRefusal, "the note names the fix, in Save's words");
-  assert.match(v.note, /\/v1\/systemone/);
-  assert.equal(jev.requests.length, from, "no call left the server");
-
-  // A trailing slash is still the same URL, and it still reaches the judge.
-  const slash = await judgePermission(PERM, settings(`${jev.url}/`), saved);
-  assert.equal(slash.outcome, "allow", "https://host/v1/ is https://host/v1");
+test("every form of a saved judge URL is judged at the same endpoint: the API root, with or without /v1", { skip }, async () => {
+  // The SDK's own default base URL carries no `/v1` and the SDK adds `/v1/systemone` itself, so the
+  // API root is the form Settings stores now. A `/v1` an older install saved names the same
+  // endpoint, so issue #129's refusal is gone, and a trailing slash still changes nothing.
+  for (const url of [jev.url.replace(/\/v1$/, ""), jev.url, `${jev.url}/`]) {
+    const from = jev.requests.length;
+    const v = await judgePermission(PERM, settings(url), saved);
+    assert.equal(v.outcome, "allow", url);
+    assert.deepEqual(jev.requests.slice(from).map((r) => r.path), ["/v1/systemone"], `${url} is asked at /v1/systemone`);
+  }
 });
 
 // --- Settings → Save (issue #129) ------------------------------------------------------------
@@ -556,8 +551,8 @@ test("any other probe failure refuses Save with the status and the server's reas
       swap.replies.push(reply);
       await assert.rejects(withJudgeLimit(limit, () => configureAutoApprove(db, secrets, saveInput(swap.url, "clef-flash"))), why, JSON.stringify(reply));
       const kept = getAutoApproveSettings(db).judge;
-      assert.equal(kept.model, "jev-latest", `a refused Save stores nothing (${JSON.stringify(reply)})`);
-      assert.equal(kept.baseUrl, "https://api.typesafe.ai/v1", "not even the URL");
+      assert.equal(kept.model, "", `a refused Save stores nothing (${JSON.stringify(reply)})`);
+      assert.equal(kept.baseUrl, "", "not even the URL");
       assert.equal(getAutoApproveSettings(db).enabled, false);
     } finally {
       await swap.close();
@@ -578,32 +573,53 @@ test("the Save probe is the Jev call module: without the SDK at TYPESAFE_PYTHON,
       return true;
     });
     assert.deepEqual(swap.requests.map((r) => r.path), ["/v1/models"], "the probe never reached the judge URL");
-    assert.equal(getAutoApproveSettings(db).judge.model, "jev-latest", "a refused Save stores nothing");
+    assert.equal(getAutoApproveSettings(db).judge.model, "", "a refused Save stores nothing");
   } finally {
     config.typesafePython = savedPython;
     await swap.close();
   }
 });
 
-test("Save refuses a System One judge URL that does not end in /v1, in the same words the card states", { skip }, async () => {
+test("Save takes an override URL in either form and lists it at /v1/models either way", { skip }, async () => {
   const { db, secrets } = saveStore(TOKEN, jev.url);
-  const noV1 = jev.url.replace(/\/v1$/, "");
-  const from = jev.requests.length;
-  await assert.rejects(
-    configureAutoApprove(db, secrets, saveInput(noV1, "jev-latest")),
-    (err: any) => {
-      assert.equal(err.status, 400, "a refusal, not a crash");
-      assert.match(err.message, sdkUrlRefusal, err.message);
-      return true;
-    },
-  );
-  assert.equal(jev.requests.length, from, "no model list and no probe left the server");
-  assert.equal(getAutoApproveSettings(db).judge.baseUrl, "https://api.typesafe.ai/v1", "the refused Save stored nothing");
+  for (const url of [jev.url.replace(/\/v1$/, ""), jev.url, `${jev.url}/`]) {
+    const from = jev.requests.length;
+    const stored = await configureAutoApprove(db, secrets, saveInput(url, "jev-latest"));
+    assert.equal(stored.judge.baseUrl, url, "the URL keeps the form the user typed");
+    assert.equal(stored.judge.protocol, "systemone", url);
+    assert.deepEqual(jev.requests.slice(from).map((r) => r.path), ["/v1/models"], `${url} is listed at /v1/models`);
+  }
+});
 
-  // A URL that ends in /v1 saves, with its trailing slash or without one.
-  const saved = await configureAutoApprove(db, secrets, saveInput(`${jev.url}/`, "jev-latest"));
-  assert.equal(saved.judge.baseUrl, `${jev.url}/`, "the URL keeps the form the user typed");
-  assert.equal(saved.judge.protocol, "systemone", "https://host/v1/ is https://host/v1");
+test("the hosted Jev judge needs only an API key: Save asks nothing and the defaults name the rest", async () => {
+  // No `skip`: the hosted path makes no call at all, so it needs neither the SDK nor a live judge.
+  // It also cannot reach TypeSafe from a test, which is the point — a Save that listed models or
+  // probed the protocol would fail here instead of passing.
+  const db = tmpDb();
+  const secrets = new SecretStore(db, "jev-save-master-key-0123");
+  const fresh = getAutoApproveSettings(db).judge;
+  assert.equal(fresh.baseUrl, "", "a fresh install names no judge URL");
+  assert.equal(fresh.model, "", "and no model");
+  assert.equal(jevBaseUrl(fresh), JEV_DEFAULT_BASE_URL, "an empty URL is TypeSafe's hosted API");
+  assert.equal(jevModel(fresh), JEV_DEFAULT_MODEL, "an empty model is the one TypeSafe's docs name");
+  assert.equal(judgeName(fresh), JEV_DEFAULT_MODEL, "the cards still name the model that answers");
+
+  // The key is the only input: with no URL beside it, it binds to the hosted origin.
+  saveAutoApproveKey(secrets, { key: "judgeToken", value: TOKEN });
+  assert.equal(savedJudgeToken(secrets).tokenOrigin, new URL(JEV_DEFAULT_BASE_URL).origin);
+  assert.equal(savedJudgeToken(secrets).judgeToken, TOKEN);
+
+  const stored = await configureAutoApprove(db, secrets, { enabled: true, judge: { yesAbove: 0.7, noBelow: 0.3 } } as any);
+  assert.equal(stored.enabled, true);
+  assert.equal(stored.judge.protocol, "systemone", "the hosted API speaks System One by definition");
+  assert.equal(stored.judge.baseUrl, "", "nothing was filled in behind the user");
+  assert.equal(stored.judge.model, "");
+
+  // TypeSafe's own URL, typed out in either form, is the same hosted judge and is asked nothing either.
+  for (const url of [JEV_DEFAULT_BASE_URL, `${JEV_DEFAULT_BASE_URL}/v1`, `${JEV_DEFAULT_BASE_URL}/v1/`]) {
+    const typed = await configureAutoApprove(db, secrets, saveInput(url, "jev-latest"));
+    assert.equal(typed.judge.protocol, "systemone", url);
+  }
 });
 
 test("Save still refuses a model the judge URL does not serve, and asks no probe", { skip }, async () => {

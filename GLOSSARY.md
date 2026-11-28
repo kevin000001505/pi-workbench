@@ -51,7 +51,7 @@ The mode in which permissions are answered by the risk judge and the reviewer in
 _Avoid_: autopilot, YOLO mode
 
 **Risk judge**:
-The model at the judge URL that rates a permission as safe, risky, or dangerous: Jev through TypeSafe's API — asked through TypeSafe's official Python SDK in one short-lived subprocess per call (`judge/system_one.py`, `callSystemOne` in `server/src/jev.ts`, ADR 0005) — or any OpenAI-compatible model, such as a local one, which the server asks itself.
+The model that rates a permission as safe, risky, or dangerous: Jev through TypeSafe's API — asked through TypeSafe's official Python SDK in one short-lived subprocess per call (`judge/system_one.py`, `callSystemOne` in `server/src/jev.ts`, ADR 0005), and configured by an API key alone, since the SDK's own defaults name TypeSafe's hosted endpoint and `jev-latest` — or any OpenAI-compatible model, such as a local one, which the server asks itself.
 _Avoid_: decision model, classifier, the SDK (the SDK is Jev's client, not the judge)
 
 **Reviewer**:

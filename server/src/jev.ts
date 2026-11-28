@@ -37,7 +37,7 @@ export type NoulQuestion = { type: "noul"; instructions: string; criteria: { tru
 
 /** What the server writes on the script's stdin. */
 export type SystemOneRequest = {
-  /** The SDK's base URL: the saved judge URL without its trailing `/v1` (the SDK adds `/v1/systemone`). */
+  /** The SDK's base URL: the API root, as `sdkBaseUrl` reads it off the saved judge URL (the SDK adds `/v1/systemone`). */
   baseUrl: string;
   /** The saved token for this origin, or nothing: the script then sends its fixed placeholder. */
   apiKey?: string;
@@ -68,18 +68,16 @@ export type SystemOneReply =
 export type SystemOneFailure = { kind: SystemOneFailureKind | "aborted"; status?: number; detail?: string; message: string };
 export type SystemOneCall = { ok: true; result: SystemOneResult } | { ok: false; failure: SystemOneFailure };
 
-/** The saved judge URL's SDK base URL, or nothing when it is not a System One URL.
- * The user types `https://api.typesafe.ai/v1`, and the SDK calls `<base>/v1/systemone`, so the
- * trailing `/v1` (and any trailing slash) comes off here. A URL that does not end in `/v1` would
- * send the call somewhere else than today's client did, so it has no base URL. */
-export function sdkBaseUrl(savedUrl: string): string | undefined {
+/** The API root to give the SDK for a saved judge URL. The SDK calls `<base>/v1/systemone`, and its
+ * own default base URL (`JEV_DEFAULT_BASE_URL`) carries no `/v1`, so a URL that ends in `/v1` — the
+ * form Settings asked for while the judge URL was a required field — has it (and any trailing slash)
+ * taken off, and any other URL is already the root. Both forms name the same API, so neither is
+ * refused: the `/v1` rule of issue #129 is gone, and a saved `https://api.typesafe.ai/v1` from an
+ * older install reads as the same endpoint as an empty override. */
+export function sdkBaseUrl(savedUrl: string): string {
   const url = savedUrl.replace(/\/+$/, "");
-  return /\/v1$/i.test(url) ? url.slice(0, -3) : undefined;
+  return /\/v1$/i.test(url) ? url.slice(0, -3) : url;
 }
-
-/** The one reason such a URL is refused, on the card and at Save: it names the path the SDK calls
- * and the fix. (issue #129: Settings → Save refuses it, a saved one is a `failed` verdict.) */
-export const sdkUrlNote = (savedUrl: string) => `the TypeSafe SDK calls ${savedUrl.replace(/\/+$/, "")}/v1/systemone; give the URL that ends in /v1`;
 
 /** The judge subprocess's environment: the server's own, with the master key and every `TYPESAFE_*`
  * variable removed. Proxy variables (`HTTPS_PROXY`, `NO_PROXY`) still reach it, and the SDK trusts

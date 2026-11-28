@@ -1216,10 +1216,15 @@ test("auto-approve settings: off by default, validated on save", () => {
   const db = tmpDb();
   const s = getAutoApproveSettings(db);
   assert.equal(s.enabled, false);
-  assert.deepEqual(s.judge, { kind: "jev", baseUrl: "https://api.typesafe.ai/v1", model: "jev-latest", protocol: "systemone", yesAbove: 0.7, noBelow: 0.3 });
+  // An empty URL and an empty model are the hosted Jev defaults: an API key is the only input.
+  assert.deepEqual(s.judge, { kind: "jev", baseUrl: "", model: "", protocol: "systemone", yesAbove: 0.7, noBelow: 0.3 });
   const judge = (patch: Record<string, unknown>) => ({ judge: { ...getAutoApproveSettings(db).judge, ...patch } }) as any;
   for (const baseUrl of ["ftp://x", ["https://j.example/v1"], 42]) assert.throws(() => saveAutoApproveSettings(db, judge({ baseUrl })), /judge URL/);
-  for (const model of ["", "  ", 7]) assert.throws(() => saveAutoApproveSettings(db, judge({ model })), /model/);
+  for (const model of [7, null, {}]) assert.throws(() => saveAutoApproveSettings(db, judge({ model })), /model/);
+  // Both overrides may be empty for the Jev kind; only a local judge must name a model id, because
+  // it runs on the agent's own endpoint and has no default to fall back on.
+  assert.equal(saveAutoApproveSettings(db, judge({ baseUrl: "", model: "" })).judge.model, "");
+  for (const model of ["", "  "]) assert.throws(() => saveAutoApproveSettings(db, judge({ kind: "local", model })), /model/);
   assert.throws(() => saveAutoApproveSettings(db, judge({ protocol: "grpc" })), /protocol/);
   for (const [noBelow, yesAbove] of [[0, 0.7], [0.3, 1], [0.7, 0.3], [0.5, 0.5], [Number.NaN, 0.7], ["0.3", 0.7]]) {
     assert.throws(() => saveAutoApproveSettings(db, judge({ noBelow, yesAbove })), /cut-off/);
@@ -1262,7 +1267,6 @@ test("the judge token is write-only and never reaches a pi environment", () => {
     { key: "judgeToken", value: "", baseUrl: url },
     { key: "judgeToken", value: "  ", baseUrl: url },
     { key: "judgeToken", value: 5, baseUrl: url },
-    { key: "judgeToken", value: "t" },
     { key: "judgeToken", value: "t", baseUrl: "ftp://x" },
     { key: "judgeToken", value: "t", baseUrl: "https://" },
     { key: "judgeToken", value: "t", baseUrl: "https://my host/v1" },
@@ -1270,6 +1274,14 @@ test("the judge token is write-only and never reaches a pi environment", () => {
     assert.throws(() => saveAutoApproveKey(store, bad), (e: any) => e.status === 400, JSON.stringify(bad));
   }
   assert.deepEqual(savedJudgeToken(store), { judgeToken: "jev-very-secret", tokenOrigin: "https://api.typesafe.ai" }, "a refused save changes nothing");
+
+  // No URL beside the key, or an empty one, means TypeSafe's hosted API: the Jev judge needs only
+  // the key, and that origin stays the one place the key is ever sent.
+  saveAutoApproveKey(store, { key: "judgeToken", value: "hosted-key" });
+  assert.deepEqual(savedJudgeToken(store), { judgeToken: "hosted-key", tokenOrigin: "https://api.typesafe.ai" }, "no URL binds the key to the hosted API");
+  saveAutoApproveKey(store, { key: "judgeToken", value: "hosted-key-2", baseUrl: "" });
+  assert.deepEqual(savedJudgeToken(store), { judgeToken: "hosted-key-2", tokenOrigin: "https://api.typesafe.ai" }, "an empty URL means the same");
+
   saveAutoApproveKey(store, { key: "judgeToken", value: null });
   assert.equal(autoApproveView(db, store).keys.judgeToken, false);
   assert.deepEqual(store.list("wb:auto-approve"), [], "removing the token leaves nothing behind");
