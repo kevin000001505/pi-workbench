@@ -12,6 +12,10 @@ export type JudgeReply = {
   body?: string;
   /** Hold the answer until the test calls `release()`, or the client hangs up (a cancel or a timeout). */
   hold?: boolean;
+  /** A `Retry-After` header on an error answer, in seconds: the delay the judge asks the client for. */
+  retryAfter?: number;
+  /** Stay at the head of the queue, so every attempt of one judgement gets this same answer. The test takes it back (`replies.length = 0`) once that judgement is over, or the next test gets it. */
+  repeat?: boolean;
 };
 
 export const SAFE = { deletes_data: 0.04, reaches_outside: 0.05, hard_to_undo: 0.03, fits_task: 0.92 };
@@ -30,7 +34,8 @@ export const PUSH = { deletes_data: 0.03, reaches_outside: 0.95, hard_to_undo: 0
  */
 export function startMockJudge(opts: { protocol: "systemone" | "openai"; model: string; token?: string; list?: "systemone" | "openai" }): Promise<{
   url: string;
-  requests: { path: string; auth?: string; body: any }[];
+  /** Every request the mock received, with the moment it arrived (a test measures a retry's delay from it). */
+  requests: { path: string; auth?: string; body: any; at: number }[];
   replies: JudgeReply[];
   /** Judge calls answered so far (one per finished POST), for tests that wait on a late verdict. */
   answered: () => number;
@@ -47,11 +52,11 @@ export function startMockJudge(opts: { protocol: "systemone" | "openai"; model: 
   let holdScripted = false;
   const held = new Set<() => void>();
   let dropped = 0;
-  const requests: { path: string; auth?: string; body: any }[] = [];
+  const requests: { path: string; auth?: string; body: any; at: number }[] = [];
   const replies: JudgeReply[] = [];
   let answered = 0;
-  const send = (res: http.ServerResponse, status: number, body: unknown) => {
-    res.writeHead(status, { "Content-Type": "application/json" });
+  const send = (res: http.ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) => {
+    res.writeHead(status, { "Content-Type": "application/json", ...headers });
     res.end(typeof body === "string" ? body : JSON.stringify(body));
   };
   const server = http.createServer(async (req, res) => {
@@ -59,7 +64,7 @@ export function startMockJudge(opts: { protocol: "systemone" | "openai"; model: 
     for await (const c of req) raw += c;
     const path = new URL(req.url ?? "/", "http://x").pathname;
     const body = raw ? JSON.parse(raw) : {};
-    requests.push({ path, auth: req.headers.authorization, body });
+    requests.push({ path, auth: req.headers.authorization, body, at: Date.now() });
     if (opts.token && req.headers.authorization !== `Bearer ${opts.token}`) return send(res, 403, { detail: "Not authenticated" });
     if (req.method === "GET" && path === "/v1/models") {
       return send(
@@ -82,13 +87,18 @@ export function startMockJudge(opts: { protocol: "systemone" | "openai"; model: 
       ...(opts.protocol === "systemone" ? { nouls: risky ? RISKY : push ? PUSH : SAFE } : { text: risky ? "RISKY" : "SAFE" }),
       hold: holdScripted,
     };
+    // `repeat` puts the answer back: a client that retries gets the same failure every time.
+    if (reply.repeat) replies.unshift(reply);
     if (reply.hold) await holdUntilReleased(held, res);
     answered++;
     if (res.destroyed) {
       dropped++;
       return;
     }
-    if (reply.status && reply.status !== 200) return send(res, reply.status, reply.body ?? { error: "mock failure" });
+    if (reply.status && reply.status !== 200) {
+      const headers = reply.retryAfter === undefined ? {} : { "Retry-After": String(reply.retryAfter) };
+      return send(res, reply.status, reply.body ?? { error: "mock failure" }, headers);
+    }
     if (reply.body !== undefined) return send(res, 200, reply.body);
     if (opts.protocol === "systemone") {
       const answers = Object.fromEntries(Object.entries(reply.nouls!).map(([k, v]) => [k, { type: "noul", noul: v }]));

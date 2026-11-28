@@ -15,7 +15,7 @@ import { after, before, test } from "node:test";
 import { DANGEROUS, RISKY, SAFE, startMockJudge } from "./mock-judge.ts";
 import { typesafeSdkSkip } from "./typesafe-python.ts";
 import { judgePermission, saveAutoApproveKey, savedJudgeToken, testJudge } from "../src/autoapprove.ts";
-import { callSystemOne, judgeChildEnv } from "../src/jev.ts";
+import { callSystemOne, judgeChildEnv, KILL_GRACE_MS } from "../src/jev.ts";
 import { config } from "../src/config.ts";
 import { openDb } from "../src/db.ts";
 import { SecretStore } from "../src/secrets.ts";
@@ -47,6 +47,17 @@ async function waitFor<T>(fn: () => T | undefined | false, ms = 20_000): Promise
     if (value) return value;
     if (Date.now() > until) throw new Error("timed out");
     await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+/** Ask Jev with a chosen judge time limit, so a retried or timed-out call costs a second, not the default 60. */
+async function withJudgeLimit<T>(ms: number, fn: () => Promise<T>): Promise<T> {
+  const saved = config.autoApproveTimeoutMs;
+  config.autoApproveTimeoutMs = ms;
+  try {
+    return await fn();
+  } finally {
+    config.autoApproveTimeoutMs = saved;
   }
 }
 
@@ -115,6 +126,10 @@ test("Settings → Test asks Jev through the same subprocess", { skip }, async (
 
 /** The judge request a mock received since `from`. */
 const judgeRequest = (mock: Awaited<ReturnType<typeof startMockJudge>>, from: number) => mock.requests.slice(from).find((r) => r.path === "/v1/systemone")!;
+/** The judge calls a mock received since `from`, with the moment each arrived. */
+const judgeCalls = (mock: Awaited<ReturnType<typeof startMockJudge>>, from: number) => mock.requests.slice(from).filter((r) => r.path === "/v1/systemone");
+/** How many judge calls a mock received since `from`: one per attempt the SDK made. */
+const judgeCallCount = (mock: Awaited<ReturnType<typeof startMockJudge>>, from: number) => judgeCalls(mock, from).length;
 
 test("the saved judge token goes only to the origin it was saved for", { skip }, async () => {
   // The judge URL is another origin than the saved token's, so no token travels to it.
@@ -138,16 +153,130 @@ test("a System One judge with no saved token is asked with a key the SDK accepts
 
 test("an HTTP failure names the status and TypeSafe's own reason, never a raw body", { skip }, async () => {
   for (const [reply, note] of [
-    [{ status: 500, body: JSON.stringify({ detail: "Model not found" }) }, /^jev-latest failed: HTTP 500: Model not found$/],
-    [{ status: 503, body: "{}" }, /^jev-latest failed: HTTP 503$/],
-    [{ status: 502, body: "Bad Gateway" }, /^jev-latest failed: HTTP 502: Bad Gateway$/],
+    [{ status: 500, body: JSON.stringify({ detail: "Model not found" }), repeat: true }, /^jev-latest failed: HTTP 500: Model not found$/],
+    [{ status: 503, body: "{}", repeat: true }, /^jev-latest failed: HTTP 503$/],
+    [{ status: 502, body: "Bad Gateway", repeat: true }, /^jev-latest failed: HTTP 502: Bad Gateway$/],
   ] as const) {
+    // `repeat`: the judge fails the same way on every retry, so the verdict is the failure, not a late answer.
     jev.replies.push(reply);
-    const v = await judgePermission(PERM, settings(jev.url), saved);
+    const from = jev.requests.length;
+    // A short limit: the retries stop at it, so one retried status costs a second, not its backoff.
+    const v = await withJudgeLimit(1_500, () => judgePermission(PERM, settings(jev.url), saved));
     assert.equal(v.outcome, "failed");
     assert.equal(v.by, "jev-latest");
     assert.match(v.note, note, JSON.stringify(reply));
     assert.ok(v.note.length < 300, "a note is a line, not a body");
+    assert.ok(judgeCallCount(jev, from) >= 2, JSON.stringify(reply) + ": a retried status");
+    jev.replies.length = 0;
+  }
+});
+
+/** The passing TypeSafe failures the judge retries (issue #128): a hiccup that may answer well the next time. */
+const RETRIED = [408, 429, 500, 502, 503, 504];
+
+test("a passing 408, 429, 500, 502, 503 or 504 is retried, and the permission is allowed", { skip }, async () => {
+  for (const status of RETRIED) {
+    jev.replies.push({ status, body: JSON.stringify({ detail: "upstream hiccup" }) });
+    const from = jev.requests.length;
+    const v = await judgePermission(PERM, settings(jev.url), saved);
+    assert.deepEqual(v.outcome, "allow", `HTTP ${status}`);
+    assert.equal(judgeCallCount(jev, from), 2, `HTTP ${status}: one retry, then the answer`);
+  }
+});
+
+test("a retry waits the delay the judge asked for in retry-after", { skip }, async () => {
+  jev.replies.push({ status: 503, body: JSON.stringify({ detail: "slow down" }), retryAfter: 1 });
+  const from = jev.requests.length;
+  const v = await judgePermission(PERM, settings(jev.url), saved);
+  assert.equal(v.outcome, "allow");
+  const calls = judgeCalls(jev, from);
+  assert.equal(calls.length, 2);
+  const gap = calls[1].at - calls[0].at;
+  assert.ok(gap >= 900, `the judge asked for 1 s, the retry waited ${gap} ms`);
+});
+
+test("a 404 or 501 is the judge's own answer, not a passing failure: one request, no retry", { skip }, async () => {
+  for (const [status, said] of [[404, "model not found"], [501, "Not implemented"]] as const) {
+    jev.replies.push({ status, body: JSON.stringify({ detail: said }) });
+    const from = jev.requests.length;
+    const v = await judgePermission(PERM, settings(jev.url), saved);
+    assert.equal(v.outcome, "failed", `HTTP ${status}`);
+    assert.match(v.note, new RegExp(`HTTP ${status}: ${said}`), `HTTP ${status}`);
+    assert.equal(judgeCallCount(jev, from), 1, `HTTP ${status}: asked once`);
+  }
+});
+
+test("a judge that never answers gives a failed verdict within the time limit plus the grace, with the timeout note", { skip }, async () => {
+  const limit = 1_000;
+  jev.replies.push({ nouls: SAFE, hold: true });
+  const from = jev.requests.length;
+  const started = Date.now();
+  const v = await withJudgeLimit(limit, () => judgePermission(PERM, settings(jev.url), saved));
+  const took = Date.now() - started;
+  assert.equal(v.outcome, "failed");
+  assert.match(v.note, /no answer within 1 s/);
+  assert.ok(took <= limit + KILL_GRACE_MS, `the judge gave up after ${took} ms, over its ${limit + KILL_GRACE_MS} ms limit`);
+  // The per-request timeout is the whole limit, so a timed-out request is never retried past it.
+  assert.equal(judgeCallCount(jev, from), 1);
+});
+
+test("a judge that fails every time is retried, and the retries stop inside the time limit", { skip }, async () => {
+  const limit = 1_500;
+  jev.replies.push({ status: 503, body: JSON.stringify({ detail: "still down" }), repeat: true });
+  try {
+    const from = jev.requests.length;
+    const started = Date.now();
+    const v = await withJudgeLimit(limit, () => judgePermission(PERM, settings(jev.url), saved));
+    const took = Date.now() - started;
+    assert.equal(v.outcome, "failed");
+    assert.match(v.note, /HTTP 503: still down/, "the note names the last failure");
+    const calls = judgeCallCount(jev, from);
+    assert.ok(calls >= 2 && calls < 4, `retried, and stopped inside the limit: ${calls} requests`);
+    assert.ok(took <= limit + KILL_GRACE_MS, `gave up after ${took} ms`);
+  } finally {
+    jev.replies.length = 0;
+  }
+});
+
+test("the SDK retries a failing judge 3 times, then gives the failure to the user", { skip }, async () => {
+  // A limit long enough for the 3 retries and their backoff, so the count is the retry rule, not the budget.
+  const limit = 8_000;
+  jev.replies.push({ status: 429, body: JSON.stringify({ detail: "rate limited" }), repeat: true });
+  try {
+    const from = jev.requests.length;
+    const started = Date.now();
+    const v = await withJudgeLimit(limit, () => judgePermission(PERM, settings(jev.url), saved));
+    const took = Date.now() - started;
+    assert.equal(v.outcome, "failed");
+    assert.match(v.note, /HTTP 429: rate limited/);
+    assert.equal(judgeCallCount(jev, from), 4, "one call and 3 retries, then the failure");
+    assert.ok(took <= limit + KILL_GRACE_MS, `gave up after ${took} ms`);
+  } finally {
+    jev.replies.length = 0;
+  }
+});
+
+test("a cancel during a retry still wins, and the child is killed", { skip }, async () => {
+  // The first call fails with 503; every later request is held, so the cancel lands while the child is retrying.
+  jev.replies.push({ status: 503, body: JSON.stringify({ detail: "upstream hiccup" }) });
+  jev.setHold(true);
+  const from = jev.requests.length;
+  const droppedBefore = jev.dropped();
+  const cancel = new AbortController();
+  const call = judgePermission(PERM, settings(jev.url), saved, undefined, cancel.signal);
+  try {
+    await waitFor(() => (judgeCallCount(jev, from) >= 2 ? 1 : undefined));
+    const cancelledAt = Date.now();
+    cancel.abort();
+    const v = await call;
+    assert.equal(v.outcome, "failed");
+    assert.match(v.note, /cancelled/);
+    assert.ok(Date.now() - cancelledAt < 2_000, "the cancel answered at once, it did not wait for the retry");
+    assert.equal(judgeChildren(), 0, "no judge child stays alive");
+    // The held retry ends because the child is gone: the mock sees the connection dropped.
+    await waitFor(() => (jev.dropped() > droppedBefore ? 1 : undefined), 5_000);
+  } finally {
+    jev.setHold(false);
   }
 });
 

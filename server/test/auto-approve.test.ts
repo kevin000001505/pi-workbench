@@ -349,9 +349,9 @@ test("safe needs no deletion and an easy undo below the no cut-off, and the task
 });
 
 for (const [name, reply, why] of [
-  ["an HTTP error", { status: 500, body: JSON.stringify({ detail: "Model not found" }) }, /HTTP 500: Model not found/],
-  ["an HTTP error with no reason", { status: 503, body: "{}" }, /HTTP 503$/],
-  ["an HTTP error with a plain-text body", { status: 502, body: "Bad Gateway\n" }, /HTTP 502: Bad Gateway$/],
+  ["an HTTP error", { status: 500, body: JSON.stringify({ detail: "Model not found" }), repeat: true }, /HTTP 500: Model not found/],
+  ["an HTTP error with no reason", { status: 503, body: "{}", repeat: true }, /HTTP 503$/],
+  ["an HTTP error with a plain-text body", { status: 502, body: "Bad Gateway\n", repeat: true }, /HTTP 502: Bad Gateway$/],
   ["a timeout", { nouls: SAFE, hold: true }, /no answer within/],
   ["an unreadable answer", { body: "<html>nope</html>" }, /unreadable/],
   ["a missing answer", { nouls: { deletes_data: 0.1, reaches_outside: 0.1, hard_to_undo: 0.1 } }, /unreadable/],
@@ -360,14 +360,30 @@ for (const [name, reply, why] of [
 ] as const) {
   test(`when Jev fails with ${name}, the card waits for the user with a failure note`, { skip: jevSkip }, async () => {
     await enable();
+    // `repeat`: the judge fails the same way on every retry, so the verdict is the failure, not a late answer.
     jev.replies.push(reply);
-    const req = await cardFor(sessionId, "please push", judged);
-    assert.equal(req.judge.state, "failed");
-    assert.match(req.judge.note, why);
-    assert.equal(mgr.summary(sessionId).status, "waiting");
-    await deny(sessionId, req);
+    try {
+      const req = await cardFor(sessionId, "please push", judged);
+      assert.equal(req.judge.state, "failed");
+      assert.match(req.judge.note, why);
+      assert.equal(mgr.summary(sessionId).status, "waiting");
+      await deny(sessionId, req);
+    } finally {
+      // A `repeat` answer stays at the head of the mock's queue until the test takes it back.
+      jev.replies.length = 0;
+    }
   });
 }
+
+test("a passing 503 is retried: the permission is allowed, and no card drops on the user", { skip: jevSkip }, async () => {
+  await enable();
+  const from = jev.requests.length;
+  jev.replies.push({ status: 503, body: JSON.stringify({ detail: "upstream hiccup" }) });
+  const added = await run(sessionId, "please push");
+  const line = added.find((m: any) => m.role === "autoAnswer");
+  assert.equal(line?.answer, "allow", "the retry answered before the judge gave up");
+  assert.equal(jev.requests.slice(from).filter((r) => r.path === "/v1/systemone").length, 2, "the judge saw the retry");
+});
 
 test("when the judge is unreachable, the card waits for the user and says why", { skip: jevSkip }, async () => {
   await enable();
