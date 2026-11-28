@@ -17,15 +17,19 @@ The request:
     {"baseUrl": <SDK base_url, no /v1>, "apiKey": <token or "">, "model": <name>,
      "state": <JSON value>, "questions": {<name>: {"type": "noul", "instructions": <str>,
                                                    "criteria": {"true": <str>, "false": <str>}}},
-     "timeoutMs": <int>, "maxRetries": <int>}
+     "timeoutMs": <int>}
+
+`timeoutMs` is the judge time limit. The SDK has no single total timeout for a call, so it is used
+both ways: as the per-request timeout, and as `RetryPolicy.timeout`, the budget for the whole call
+including its retries. MAX_RETRIES and RETRY_STATUSES below are the retry rule.
 
 The API key arrives on stdin, never in the environment or in argv. The SDK refuses an empty key, so
 a request with no token gets a fixed placeholder: a keyless System One server (llama-swap) ignores
 it. Nothing is written to stdout but the one line, and stderr stays empty: the server reads stdout
 only.
 
-The server owns the question wording, the rating rule, and the notes. This script only speaks the
-wire.
+The server owns the question wording, the rating rule, the notes, and the time limit. This script
+speaks the wire, including the retry rule that turns a passing failure into a retry.
 """
 
 from __future__ import annotations
@@ -44,6 +48,15 @@ from typesafe_sdk import (
 
 # The SDK rejects an empty key, and a keyless System One server ignores this one. Not a secret.
 PLACEHOLDER_API_KEY = "workbench-no-api-key"
+
+# The judge's retry policy (issue #128), stated instead of the SDK's default (2 retries on 408, 429
+# and every 5xx). A passing TypeSafe failure is retried, so one TypeSafe hiccup does not drop a
+# permission on the user.
+MAX_RETRIES = 3
+# The statuses that may answer well the next time. 404 and 501 are not among them: they answer the
+# same way every time, and 501 is how a chat-only model says so — a probe must read that at once.
+RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
+
 
 # The SDK's own message for a failure the server cannot name better: never the API key.
 MAX_MESSAGE = 400
@@ -131,9 +144,18 @@ def main() -> None:
     if not isinstance(api_key, str) or not api_key.strip():
         api_key = PLACEHOLDER_API_KEY
     timeout_ms = request.get("timeoutMs")
-    timeout = timeout_ms / 1000 if isinstance(timeout_ms, (int, float)) and timeout_ms > 0 else None
-    max_retries = request.get("maxRetries")
-    retry = RetryPolicy(max_retries=max_retries if isinstance(max_retries, int) else 0)
+    seconds = timeout_ms / 1000 if isinstance(timeout_ms, (int, float)) and timeout_ms > 0 else None
+    # The SDK has no single total timeout for a call, so the judge time limit is both: the per-request
+    # timeout below, and the whole retry budget here. A retried call cannot outlast the judge's limit,
+    # and a request that timed out has already used it, so it is not retried past the limit.
+    retry = RetryPolicy(
+        max_retries=MAX_RETRIES,
+        http_statuses=set(RETRY_STATUSES),
+        respect_retry_after=True,
+        api_connection_error=True,
+        api_timeout_error=True,
+        timeout=seconds,
+    )
 
     try:
         built = noul_questions(questions)
@@ -146,7 +168,7 @@ def main() -> None:
             api_key=api_key,
             base_url=base_url,
             model=model,
-            timeout=timeout,
+            timeout=seconds,
             retry=retry,
             # Plain JSON on every Python version, whatever zstd support the interpreter has.
             compression=False,

@@ -19,12 +19,18 @@ import { config } from "./config.ts";
  * proxy variables still reach it and only Settings decides where Jev is called and with which key.
  * A cancel (the user's click on a permission card, a stopped run) kills the child at once; the
  * server also kills it at the judge time limit.
+ *
+ * A passing TypeSafe failure is retried inside that limit (issue #128). `timeoutMs` is the judge
+ * time limit and the script uses it twice — as the per-request timeout and as the whole retry
+ * budget — so a retried call cannot outlast it. The retry rule itself (which statuses, how many,
+ * `retry-after`) is the script's `RetryPolicy`. The server's kill at the limit plus a grace is the
+ * backstop when the child ignores both.
  */
 
 /** The script's path is fixed by the server, never by Settings. Isolated mode keeps a planted module out. */
 const JUDGE_SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "judge", "system_one.py");
 /** How long past the judge time limit the server waits before it kills the child. */
-const KILL_GRACE_MS = 2_000;
+export const KILL_GRACE_MS = 2_000;
 
 /** One System One question, as the risk judge words it. */
 export type NoulQuestion = { type: "noul"; instructions: string; criteria: { true: string; false: string } };
@@ -39,10 +45,8 @@ export type SystemOneRequest = {
   /** The call under judgement, as `stateOf` builds it. */
   state: unknown;
   questions: Record<string, NoulQuestion>;
-  /** The judge time limit: the SDK's per-request timeout, and the server's kill at this plus a grace. */
+  /** The judge time limit (`AUTO_APPROVE_TIMEOUT_MS`): the script's per-request timeout and its whole retry budget, and the server's kill at this plus a grace. */
   timeoutMs: number;
-  /** Retries the SDK makes on a passing failure (429, 5xx, a dropped connection). Zero is today's behaviour; the judge's retry policy and its share of the time limit are issue #128. */
-  maxRetries?: number;
 };
 
 /** The API's own answers, keyed by question name. */
