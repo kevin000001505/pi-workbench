@@ -72,8 +72,9 @@ export function sdkBaseUrl(savedUrl: string): string | undefined {
   return /\/v1$/i.test(url) ? url.slice(0, -3) : undefined;
 }
 
-/** The note that names the fix for such a URL. */
-export const sdkUrlNote = (savedUrl: string) => `the judge URL must end in /v1 (the TypeSafe SDK calls ${savedUrl.replace(/\/+$/, "")}/v1/systemone)`;
+/** The one reason such a URL is refused, on the card and at Save: it names the path the SDK calls
+ * and the fix. (issue #129: Settings → Save refuses it, a saved one is a `failed` verdict.) */
+export const sdkUrlNote = (savedUrl: string) => `the TypeSafe SDK calls ${savedUrl.replace(/\/+$/, "")}/v1/systemone; give the URL that ends in /v1`;
 
 /** The judge subprocess's environment: the server's own, with the master key and every `TYPESAFE_*`
  * variable removed. Proxy variables (`HTTPS_PROXY`, `NO_PROXY`) still reach it, and the SDK trusts

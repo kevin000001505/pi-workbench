@@ -14,7 +14,7 @@ import path from "node:path";
 import { after, before, test } from "node:test";
 import { DANGEROUS, RISKY, SAFE, startMockJudge } from "./mock-judge.ts";
 import { typesafeSdkSkip } from "./typesafe-python.ts";
-import { judgePermission, saveAutoApproveKey, savedJudgeToken, testJudge } from "../src/autoapprove.ts";
+import { configureAutoApprove, getAutoApproveSettings, judgePermission, listModelsFor, saveAutoApproveKey, savedJudgeToken, testJudge } from "../src/autoapprove.ts";
 import { callSystemOne, judgeChildEnv, KILL_GRACE_MS } from "../src/jev.ts";
 import { config } from "../src/config.ts";
 import { openDb } from "../src/db.ts";
@@ -49,6 +49,9 @@ async function waitFor<T>(fn: () => T | undefined | false, ms = 20_000): Promise
     await new Promise((r) => setTimeout(r, 25));
   }
 }
+
+/** How a System One URL the SDK cannot reach is refused, in the same words on the card and on Save. */
+const sdkUrlRefusal = /the TypeSafe SDK calls \S+\/v1\/systemone; give the URL that ends in \/v1/;
 
 /** Ask Jev with a chosen judge time limit, so a retried or timed-out call costs a second, not the default 60. */
 async function withJudgeLimit<T>(ms: number, fn: () => Promise<T>): Promise<T> {
@@ -409,11 +412,153 @@ test("a saved System One judge URL that does not end in /v1 is a failed verdict 
   const from = jev.requests.length;
   const v = await judgePermission(PERM, settings(url), saved);
   assert.equal(v.outcome, "failed");
-  assert.match(v.note, /the judge URL must end in \/v1/);
+  assert.match(v.note, sdkUrlRefusal, "the note names the fix, in Save's words");
   assert.match(v.note, /\/v1\/systemone/);
   assert.equal(jev.requests.length, from, "no call left the server");
 
   // A trailing slash is still the same URL, and it still reaches the judge.
   const slash = await judgePermission(PERM, settings(`${jev.url}/`), saved);
   assert.equal(slash.outcome, "allow", "https://host/v1/ is https://host/v1");
+});
+
+// --- Settings → Save (issue #129) ------------------------------------------------------------
+
+/** A Save request for one judge URL and model, as Settings → Save sends it. */
+const saveInput = (baseUrl: string, model: string) => ({ enabled: true, judge: { baseUrl, model, yesAbove: 0.7, noBelow: 0.3 } });
+
+/** A settings row and token store of its own, so one Save does not change another test's saved judge. */
+function saveStore(token: string | undefined, url: string) {
+  const db = tmpDb();
+  const secrets = new SecretStore(db, "jev-save-master-key-0123");
+  if (token) saveAutoApproveKey(secrets, { key: "judgeToken", value: token, baseUrl: url });
+  return { db, secrets };
+}
+
+/** A judge URL that lists in the OpenAI shape and answers Nouls: what llama-swap serves. */
+const startSwapJudge = (token?: string) => startMockJudge({ protocol: "systemone", model: "clef-flash", list: "openai", token });
+
+test("Save stores systemone from a TypeSafe model list, with no probe at all", { skip }, async () => {
+  const { db, secrets } = saveStore(TOKEN, jev.url);
+  const from = jev.requests.length;
+  const saved = await configureAutoApprove(db, secrets, saveInput(jev.url, "jev-latest"));
+  assert.equal(saved.judge.protocol, "systemone");
+  assert.deepEqual(jev.requests.slice(from).map((r) => r.path), ["/v1/models"], "a TypeSafe list needs no System One probe");
+});
+
+test("Save probes an OpenAI-shaped list through the SDK and stores systemone", { skip }, async () => {
+  const swap = await startSwapJudge("swap-token");
+  const { db, secrets } = saveStore("swap-token", swap.url);
+  try {
+    const from = swap.requests.length;
+    const saved = await configureAutoApprove(db, secrets, saveInput(swap.url, "clef-flash"));
+    assert.equal(saved.judge.protocol, "systemone", "the probe decided, not the list shape");
+    const calls = swap.requests.slice(from);
+    assert.deepEqual(calls.map((r) => r.path), ["/v1/models", "/v1/systemone"], "the list is TypeScript, the probe is the SDK call");
+    assert.equal(calls[1].auth, "Bearer swap-token", "the saved token, on the origin it was saved for");
+    assert.equal(calls[1].body.model, "clef-flash");
+    assert.equal(calls[1].body.state.call.command, "ls", "the same harmless call Settings → Test asks");
+    assert.deepEqual(Object.keys(calls[1].body.questions).sort(), ["deletes_data", "fits_task", "hard_to_undo", "reaches_outside"], "the judge's own four Nouls");
+  } finally {
+    await swap.close();
+  }
+});
+
+test("a 404 or 501 on the Save probe stores openai after one request (a chat-only model)", { skip }, async () => {
+  for (const [status, said] of [[404, "not found"], [501, "Not implemented"]] as const) {
+    const swap = await startSwapJudge();
+    const { db, secrets } = saveStore(undefined, swap.url);
+    try {
+      swap.replies.push({ status, body: JSON.stringify({ detail: said }) });
+      const from = swap.requests.length;
+      const saved = await configureAutoApprove(db, secrets, saveInput(swap.url, "clef-flash"));
+      assert.equal(saved.judge.protocol, "openai", `HTTP ${status}: a chat model`);
+      assert.equal(judgeCallCount(swap, from), 1, `HTTP ${status}: asked once, not retried`);
+    } finally {
+      await swap.close();
+    }
+  }
+});
+
+test("any other probe failure refuses Save with the status and the server's reason, and stores nothing", { skip }, async () => {
+  for (const [reply, why, limit] of [
+    [{ status: 500, body: JSON.stringify({ error: { message: "upstream command exited prematurely" } }), repeat: true }, /Can't tell whether clef-flash speaks System One: HTTP 500: upstream command exited prematurely/, 1_500],
+    [{ status: 401, body: JSON.stringify({ detail: "Invalid API key" }) }, /Can't tell whether clef-flash speaks System One: HTTP 401: Invalid API key/, 5_000],
+    [{ nouls: SAFE, hold: true }, /Can't tell whether clef-flash speaks System One: no answer within 1 s/, 1_000],
+    [{ body: "<html>nope</html>" }, /Can't tell whether clef-flash speaks System One: the answer was unreadable/, 5_000],
+  ] as const) {
+    const swap = await startSwapJudge();
+    const { db, secrets } = saveStore(undefined, swap.url);
+    try {
+      swap.replies.push(reply);
+      await assert.rejects(withJudgeLimit(limit, () => configureAutoApprove(db, secrets, saveInput(swap.url, "clef-flash"))), why, JSON.stringify(reply));
+      const kept = getAutoApproveSettings(db).judge;
+      assert.equal(kept.model, "jev-latest", `a refused Save stores nothing (${JSON.stringify(reply)})`);
+      assert.equal(kept.baseUrl, "https://api.typesafe.ai/v1", "not even the URL");
+      assert.equal(getAutoApproveSettings(db).enabled, false);
+    } finally {
+      await swap.close();
+    }
+  }
+});
+
+test("the Save probe is the Jev call module: without the SDK at TYPESAFE_PYTHON, Save refuses and stores nothing", { skip }, async () => {
+  // The list is TypeScript and still answers; only the probe can fail, and it fails the way a judge
+  // call fails when the SDK is not there. A Save that probed with its own fetch would store systemone.
+  const swap = await startSwapJudge();
+  const { db, secrets } = saveStore(undefined, swap.url);
+  const savedPython = config.typesafePython;
+  config.typesafePython = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "wb-no-judge-")), "bin", "python");
+  try {
+    await assert.rejects(configureAutoApprove(db, secrets, saveInput(swap.url, "clef-flash")), (err: any) => {
+      assert.match(err.message, /Can't tell whether clef-flash speaks System One: the TypeSafe SDK is not installed/, err.message);
+      return true;
+    });
+    assert.deepEqual(swap.requests.map((r) => r.path), ["/v1/models"], "the probe never reached the judge URL");
+    assert.equal(getAutoApproveSettings(db).judge.model, "jev-latest", "a refused Save stores nothing");
+  } finally {
+    config.typesafePython = savedPython;
+    await swap.close();
+  }
+});
+
+test("Save refuses a System One judge URL that does not end in /v1, in the same words the card states", { skip }, async () => {
+  const { db, secrets } = saveStore(TOKEN, jev.url);
+  const noV1 = jev.url.replace(/\/v1$/, "");
+  const from = jev.requests.length;
+  await assert.rejects(
+    configureAutoApprove(db, secrets, saveInput(noV1, "jev-latest")),
+    (err: any) => {
+      assert.equal(err.status, 400, "a refusal, not a crash");
+      assert.match(err.message, sdkUrlRefusal, err.message);
+      return true;
+    },
+  );
+  assert.equal(jev.requests.length, from, "no model list and no probe left the server");
+  assert.equal(getAutoApproveSettings(db).judge.baseUrl, "https://api.typesafe.ai/v1", "the refused Save stored nothing");
+
+  // A URL that ends in /v1 saves, with its trailing slash or without one.
+  const saved = await configureAutoApprove(db, secrets, saveInput(`${jev.url}/`, "jev-latest"));
+  assert.equal(saved.judge.baseUrl, `${jev.url}/`, "the URL keeps the form the user typed");
+  assert.equal(saved.judge.protocol, "systemone", "https://host/v1/ is https://host/v1");
+});
+
+test("Save still refuses a model the judge URL does not serve, and asks no probe", { skip }, async () => {
+  const { db, secrets } = saveStore(TOKEN, jev.url);
+  const from = jev.requests.length;
+  await assert.rejects(configureAutoApprove(db, secrets, saveInput(jev.url, "jev-typo")), /jev-typo is not served at/, "the typo check is unchanged");
+  assert.deepEqual(jev.requests.slice(from).map((r) => r.path), ["/v1/models"], "the list check comes before any probe");
+});
+
+test("Settings → List models fills from a TypeSafe list and from an OpenAI-compatible list (no SDK, no probe)", async () => {
+  const { db, secrets } = saveStore(TOKEN, jev.url);
+  assert.deepEqual(await listModelsFor(db, secrets, jev.url), { protocol: "systemone", models: ["jev-latest"] });
+  const swap = await startSwapJudge();
+  try {
+    assert.deepEqual(await listModelsFor(db, secrets, swap.url), { protocol: "openai", models: ["clef-flash"] }, "both list shapes, one TypeScript GET");
+  } finally {
+    await swap.close();
+  }
+  await configureAutoApprove(db, secrets, saveInput(jev.url, "jev-latest"));
+  assert.deepEqual(await listModelsFor(db, secrets, ""), { protocol: "systemone", models: ["jev-latest"] }, "no URL lists the saved judge");
+  await assert.rejects(listModelsFor(db, secrets, jev.url.replace(/\/v1$/, "/nothing")), /HTTP 404/);
 });

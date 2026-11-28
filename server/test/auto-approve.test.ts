@@ -191,7 +191,10 @@ test("the token goes only to the URL it was saved for, never to another host", {
   await run(sessionId, "please push");
   const sent = chat.requests.slice(from);
   assert.ok(sent.some((r) => r.path === "/v1/models") && sent.some((r) => r.path === "/v1/chat/completions"));
-  assert.ok(sent.every((r) => r.auth === undefined), "the TypeSafe token never reaches the chat server");
+  // The Save probe is the Jev call module too (issue #129), and the SDK refuses an empty key: with no
+  // token saved for this host the probe carries only the judge script's fixed placeholder key.
+  assert.ok(sent.every((r) => !String(r.auth ?? "").includes(TOKEN)), "the TypeSafe token never reaches the chat server");
+  assert.equal(sent.filter((r) => r.auth !== undefined).length, 1, "only the probe carries a key, and it is the placeholder");
   // Saving a new token binds it to the URL it was saved with.
   auto.saveAutoApproveKey(secrets, { key: "judgeToken", value: "chat-token", baseUrl: chat.url });
   await auto.listModelsFor(db, secrets, chat.url);
@@ -235,19 +238,24 @@ test("a System One model behind an OpenAI-shaped list (llama-swap) is asked at S
     assert.ok(added.some((m: any) => m.role === "autoAnswer"));
     assert.ok(swap.requests.every((r) => r.path !== "/v1/chat/completions"), "no chat call to a System One model");
     // A chat model says it doesn't serve the path: llama.cpp with 404, vLLM-style servers with 501.
+    // The probe is the Jev call module (issue #129), and its retry rule retries neither status.
     await enable({ baseUrl: chat.url, model: "mock-judge" });
     swap.replies.push({ status: 501 });
+    const probed = swap.requests.length;
     assert.equal((await enable({ baseUrl: swap.url, model: "clef-flash" })).judge.protocol, "openai");
-    // A model that can't answer the probe is not saved, and the refusal says why.
+    assert.equal(swap.requests.slice(probed).filter((r) => r.path === "/v1/systemone").length, 1, "asked once, not retried");
+    // A model that can't answer the probe is not saved, and the refusal says why — in the words a judge
+    // failure uses. `repeat`: a retried status must fail every time, or a retry would answer well.
     await enable({ baseUrl: chat.url, model: "mock-judge" });
     for (const [reply, why] of [
-      [{ status: 500, body: JSON.stringify({ error: { message: "upstream command exited prematurely" } }) }, /clef-flash.*HTTP 500: upstream command exited prematurely/],
+      [{ status: 500, body: JSON.stringify({ error: { message: "upstream command exited prematurely" } }), repeat: true }, /clef-flash.*HTTP 500: upstream command exited prematurely/],
       [{ nouls: SAFE, hold: true }, /clef-flash.*no answer within/],
-      [{ body: "<html>nope</html>" }, /clef-flash.*HTTP 200/],
+      [{ body: "<html>nope</html>" }, /clef-flash.*the answer was unreadable/],
     ] as const) {
       swap.replies.push(reply);
       await assert.rejects(enable({ baseUrl: swap.url, model: "clef-flash" }), why);
       assert.equal(auto.getAutoApproveSettings(db).judge.model, "mock-judge", "a refused save changes nothing");
+      swap.replies.length = 0; // `repeat` keeps its reply at the head: drop it before the next case.
     }
   } finally {
     auto.saveAutoApproveKey(secrets, { key: "judgeToken", value: TOKEN, baseUrl: jev.url });
