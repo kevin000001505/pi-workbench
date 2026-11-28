@@ -3,6 +3,7 @@ import type { Db } from "./db.ts";
 import { getSetting, putSetting } from "./db.ts";
 import { complete, listModelsAt, within } from "./llm.ts";
 import { GLOBAL_SCOPE, type SecretStore } from "./secrets.ts";
+import { callSystemOne, sdkBaseUrl, sdkUrlNote, type SystemOneAnswers, type SystemOneFailure } from "./jev.ts";
 import { getModelSettings, LLM_KEY_ENV } from "./settings.ts";
 
 /**
@@ -399,22 +400,14 @@ export async function judgePermission(p: Permission, settings: AutoApproveSettin
   }
 
   const token = tokenFor(j.baseUrl, saved);
-  let res: Response;
-  let text: string;
-  try {
-    res = await fetch(`${j.baseUrl.replace(/\/+$/, "")}/systemone`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...authHeaders(token) },
-      body: JSON.stringify({ model: j.model, state: stateOf(p), questions: QUESTIONS }),
-      signal: within(config.autoApproveTimeoutMs, cancel),
-    });
-    text = await res.text();
-  } catch (err) {
-    return { outcome: "failed", by, note: `${by} failed: ${why(err)}` };
-  }
-  if (!res.ok) return { outcome: "failed", by, note: `${by} failed: HTTP ${res.status}${serverSays(text)}` };
-  const answers = readNouls(text);
-  if (!answers) return { outcome: "failed", by, note: `${by} failed: the answer was unreadable (expected a probability from 0 to 1 for each question)` };
+  // Jev is asked through TypeSafe's own SDK, in one subprocess (ADR 0005). The SDK takes the base
+  // URL without the `/v1` the user typed and adds `/v1/systemone` itself.
+  const base = sdkBaseUrl(j.baseUrl);
+  if (!base) return { outcome: "failed", by, note: `${by} failed: ${sdkUrlNote(j.baseUrl)}` };
+  const call = await callSystemOne({ baseUrl: base, apiKey: token, model: j.model, state: stateOf(p), questions: QUESTIONS, timeoutMs: config.autoApproveTimeoutMs }, cancel);
+  if (!call.ok) return { outcome: "failed", by, note: `${by} failed: ${jevFailureNote(call.failure)}` };
+  const answers = readAnswers(call.result.answers);
+  if (!answers) return { outcome: "failed", by, note: `${by} failed: ${UNREADABLE}` };
   const detail = (Object.keys(QUESTIONS) as (keyof Answers)[]).map((k) => `${k} ${answers[k].toFixed(2)}`).join(" · ");
   const level = rate(answers, j);
   if (level === "safe") return { outcome: "allow", by, detail };
@@ -423,17 +416,34 @@ export async function judgePermission(p: Permission, settings: AutoApproveSettin
 
 function readNouls(text: string): Answers | undefined {
   try {
-    const answers = JSON.parse(text)?.answers;
-    const out = {} as Answers;
-    for (const k of Object.keys(QUESTIONS) as (keyof Answers)[]) {
-      const p = answers?.[k]?.noul;
-      if (typeof p !== "number" || !(p >= 0 && p <= 1)) return undefined;
-      out[k] = p;
-    }
-    return out;
+    return readAnswers(JSON.parse(text)?.answers);
   } catch {
     return undefined;
   }
+}
+
+/** The SDK call's answers, in the order the judge rates them. Nothing when one is not a probability. */
+function readAnswers(answers: SystemOneAnswers | undefined): Answers | undefined {
+  if (!answers || typeof answers !== "object") return undefined;
+  const out = {} as Answers;
+  for (const k of Object.keys(QUESTIONS) as (keyof Answers)[]) {
+    const p = (answers as any)[k]?.noul;
+    if (typeof p !== "number" || !(p >= 0 && p <= 1)) return undefined;
+    out[k] = p;
+  }
+  return out;
+}
+
+/** The answer that carried no probability for a question. */
+const UNREADABLE = "the answer was unreadable (expected a probability from 0 to 1 for each question)";
+
+/** Why the Jev call failed, in the words of a note: an HTTP status with TypeSafe's own reason, no
+ * answer in time, a connection that refused, or the SDK that is not installed. Never a raw body. */
+function jevFailureNote(f: SystemOneFailure): string {
+  if (f.kind === "timeout") return `no answer within ${Math.round(config.autoApproveTimeoutMs / 1000)} s`;
+  if (f.kind === "aborted") return "the judge call was cancelled";
+  if (f.kind === "http") return typeof f.status === "number" && f.status >= 300 ? `HTTP ${f.status}${serverSays(f.detail ?? "")}` : UNREADABLE;
+  return f.message || UNREADABLE;
 }
 
 /** The reply must be the one word (markdown or a full stop around it is fine); a hedge is no answer. */
