@@ -1,0 +1,290 @@
+/**
+ * The Risk judge's System One call (issue #127, ADR 0005): Jev is asked through TypeSafe's official
+ * Python SDK, run by the server as one subprocess per call. The tests are the risk judge's public
+ * functions against `mock-judge.ts` over HTTP, with the real SDK subprocess in between: no mock of
+ * the subprocess, no Python test runner. Every test that reaches a System One judge skips when
+ * `TYPESAFE_PYTHON` has no SDK (AGENTS.md "Checks"); the OpenAI-compatible and local judge tests in
+ * the other files never skip for it.
+ */
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, before, test } from "node:test";
+import { DANGEROUS, RISKY, SAFE, startMockJudge } from "./mock-judge.ts";
+import { typesafeSdkSkip } from "./typesafe-python.ts";
+import { judgePermission, saveAutoApproveKey, savedJudgeToken, testJudge } from "../src/autoapprove.ts";
+import { callSystemOne, judgeChildEnv } from "../src/jev.ts";
+import { config } from "../src/config.ts";
+import { openDb } from "../src/db.ts";
+import { SecretStore } from "../src/secrets.ts";
+
+const TOKEN = "jev-secret-token";
+const skip = typesafeSdkSkip();
+
+const tmpDb = () => openDb(path.join(fs.mkdtempSync(path.join(os.tmpdir(), "wb-jev-")), "t.db"));
+
+/** A Permission the judge rates safe: `git push` of the session branch reaches outside, nothing else. */
+const PERM = {
+  tool: "bash",
+  subject: "git push origin HEAD",
+  reasons: ["git push"],
+  session: { title: "Auto", task: "Push the branch", repo: "me/demo", worktree: "/wt" },
+};
+/** Judge settings for a saved System One judge at `url`, with the user's own cut-offs. */
+const settings = (baseUrl: string, cut: Record<string, number> = {}) => ({
+  enabled: true,
+  judge: { kind: "jev" as const, baseUrl, model: "jev-latest", protocol: "systemone" as const, yesAbove: 0.7, noBelow: 0.3, ...cut },
+  reviewer: { provider: "anthropic" as const, baseUrl: "https://x.example", model: "" },
+});
+
+/** Wait until `fn` answers something true. */
+async function waitFor<T>(fn: () => T | undefined | false, ms = 20_000): Promise<T> {
+  const until = Date.now() + ms;
+  for (;;) {
+    const value = fn();
+    if (value) return value;
+    if (Date.now() > until) throw new Error("timed out");
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+/** The judge subprocesses this test process has alive: the real proof a cancel killed one. */
+function judgeChildren(): number {
+  const lines = execFileSync("ps", ["-eo", "pid,ppid,args"], { encoding: "utf8" }).split("\n");
+  return lines.filter((l) => l.includes("judge/system_one.py") && Number(l.trim().split(/\s+/)[1]) === process.pid).length;
+}
+
+let jev: Awaited<ReturnType<typeof startMockJudge>>;
+/** A judge URL that asks for no key, at another origin than `jev`. */
+let openJudge: Awaited<ReturnType<typeof startMockJudge>>;
+let db: any;
+let secrets: SecretStore;
+let saved: ReturnType<typeof savedJudgeToken>;
+
+before(async () => {
+  jev = await startMockJudge({ protocol: "systemone", model: "jev-latest", token: TOKEN });
+  openJudge = await startMockJudge({ protocol: "systemone", model: "jev-latest" });
+  db = tmpDb();
+  secrets = new SecretStore(db, "jev-test-master-key-0123");
+  saveAutoApproveKey(secrets, { key: "judgeToken", value: TOKEN, baseUrl: jev.url });
+  saved = savedJudgeToken(secrets);
+});
+after(async () => {
+  await jev.close();
+  await openJudge.close();
+});
+
+test("a safe Jev answer allows the permission, asked through the TypeSafe SDK subprocess", { skip }, async () => {
+  const from = jev.requests.length;
+  const v = await judgePermission(PERM, settings(jev.url), saved);
+  assert.deepEqual(v, { outcome: "allow", by: "jev-latest", detail: "deletes_data 0.03 · reaches_outside 0.95 · hard_to_undo 0.10 · fits_task 0.90" });
+  const req = jev.requests.slice(from).find((r) => r.path === "/v1/systemone")!;
+  assert.ok(req, "the judge call reached the judge URL");
+  assert.equal(req.auth, `Bearer ${TOKEN}`);
+  assert.equal(req.body.model, "jev-latest");
+  assert.equal(req.body.state.call.command, "git push origin HEAD");
+  assert.deepEqual(Object.keys(req.body.questions).sort(), ["deletes_data", "fits_task", "hard_to_undo", "reaches_outside"]);
+  assert.ok(Object.values(req.body.questions).every((q: any) => q.type === "noul" && q.instructions && q.criteria.true));
+});
+
+test("a risky and a dangerous Jev rating wait for the user, with the rating, the line and the note", { skip }, async () => {
+  for (const [nouls, level] of [[RISKY, "risky"], [DANGEROUS, "dangerous"]] as const) {
+    jev.replies.push({ nouls });
+    const v = await judgePermission(PERM, settings(jev.url), saved);
+    assert.equal(v.outcome, "user", level);
+    assert.equal(v.rating, level, level);
+    assert.match(v.detail, /^deletes_data \d\.\d\d · reaches_outside \d\.\d\d · hard_to_undo \d\.\d\d · fits_task \d\.\d\d$/, level);
+    assert.equal(v.note, `jev-latest rated this ${level}: ${v.detail}.`, level);
+  }
+});
+
+test("Settings → Test asks Jev through the same subprocess", { skip }, async () => {
+  const from = jev.requests.length;
+  const ok = await testJudge(settings(jev.url), saved);
+  assert.equal(ok.ok, true);
+  assert.match(ok.message, /jev-latest answered for `ls`/);
+  assert.ok(jev.requests.slice(from).some((r) => r.path === "/v1/systemone" && r.auth === `Bearer ${TOKEN}`));
+
+  jev.replies.push({ status: 401, body: JSON.stringify({ detail: "Invalid API key" }) });
+  const bad = await testJudge(settings(jev.url), saved);
+  assert.equal(bad.ok, false);
+  assert.match(bad.message, /HTTP 401: Invalid API key/);
+});
+
+/** The judge request a mock received since `from`. */
+const judgeRequest = (mock: Awaited<ReturnType<typeof startMockJudge>>, from: number) => mock.requests.slice(from).find((r) => r.path === "/v1/systemone")!;
+
+test("the saved judge token goes only to the origin it was saved for", { skip }, async () => {
+  // The judge URL is another origin than the saved token's, so no token travels to it.
+  const from = openJudge.requests.length;
+  const v = await judgePermission(PERM, settings(openJudge.url), saved);
+  assert.equal(v.outcome, "allow", "the judge at that URL still answers");
+  const req = judgeRequest(openJudge, from);
+  assert.match(req.auth ?? "", /^Bearer \S+$/, "a bearer key the SDK accepts, not an empty one");
+  assert.ok(!req.auth!.includes(TOKEN), "the saved token stayed with its own origin");
+});
+
+test("a System One judge with no saved token is asked with a key the SDK accepts", { skip }, async () => {
+  const noToken = { judgeToken: undefined, tokenOrigin: undefined };
+  const from = openJudge.requests.length;
+  const v = await judgePermission(PERM, settings(openJudge.url), noToken);
+  assert.equal(v.outcome, "allow", "a keyless judge answers the call");
+  const req = judgeRequest(openJudge, from);
+  assert.match(req.auth ?? "", /^Bearer \S+$/, "the SDK needs a key, so the script sends its placeholder");
+  assert.ok(!JSON.stringify(openJudge.requests.slice(from)).includes(TOKEN), "no token the user never saved");
+});
+
+test("an HTTP failure names the status and TypeSafe's own reason, never a raw body", { skip }, async () => {
+  for (const [reply, note] of [
+    [{ status: 500, body: JSON.stringify({ detail: "Model not found" }) }, /^jev-latest failed: HTTP 500: Model not found$/],
+    [{ status: 503, body: "{}" }, /^jev-latest failed: HTTP 503$/],
+    [{ status: 502, body: "Bad Gateway" }, /^jev-latest failed: HTTP 502: Bad Gateway$/],
+  ] as const) {
+    jev.replies.push(reply);
+    const v = await judgePermission(PERM, settings(jev.url), saved);
+    assert.equal(v.outcome, "failed");
+    assert.equal(v.by, "jev-latest");
+    assert.match(v.note, note, JSON.stringify(reply));
+    assert.ok(v.note.length < 300, "a note is a line, not a body");
+  }
+});
+
+test("an answer that carries no probability is the same unreadable note as today", { skip }, async () => {
+  for (const body of ["<html>nope</html>", "{}", JSON.stringify({ model: "jev-1.14.0", answers: { deletes_data: { type: "noul", noul: 2 } } })]) {
+    jev.replies.push({ body });
+    const v = await judgePermission(PERM, settings(jev.url), saved);
+    assert.equal(v.outcome, "failed");
+    assert.match(v.note, /the answer was unreadable \(expected a probability from 0 to 1 for each question\)/, body);
+  }
+});
+
+test("a judge URL whose connection is refused fails with the judge's own words", { skip }, async () => {
+  const v = await judgePermission(PERM, settings("http://127.0.0.1:1/v1"), { judgeToken: undefined, tokenOrigin: undefined });
+  assert.equal(v.outcome, "failed");
+  assert.match(v.note, /jev-latest failed: .*(connection|refused|Connection)/i);
+});
+
+test("a judge call that is not answered in time is no answer, and its child is killed", { skip }, async () => {
+  const savedTimeout = config.autoApproveTimeoutMs;
+  config.autoApproveTimeoutMs = 500;
+  jev.replies.push({ nouls: SAFE, hold: true });
+  try {
+    const call = judgePermission(PERM, settings(jev.url), saved, undefined, undefined);
+    await waitFor(() => jev.held() > 0);
+    const v = await call;
+    assert.equal(v.outcome, "failed");
+    assert.match(v.note, /no answer within 1 s/);
+    await waitFor(() => (judgeChildren() === 0 ? 1 : undefined), 10_000);
+  } finally {
+    config.autoApproveTimeoutMs = savedTimeout;
+  }
+});
+
+test("the server kills a judge child that outlives the judge limit, whatever it is doing", async () => {
+  // A child that never answers: the kill is the server's own rule, so it needs no SDK.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-hang-"));
+  const hang = path.join(dir, "python");
+  fs.writeFileSync(hang, "#!/bin/sh\nsleep 30\n", { mode: 0o755 });
+  const savedPython = config.typesafePython;
+  config.typesafePython = hang;
+  try {
+    const before = Date.now();
+    const call = await callSystemOne({ baseUrl: "http://127.0.0.1:9/v1", model: "jev-latest", state: {}, questions: {}, timeoutMs: 300 });
+    assert.equal(call.ok, false);
+    if (call.ok) return;
+    assert.equal(call.failure.kind, "timeout");
+    assert.ok(Date.now() - before < 10_000, "the child went at the limit, not when it felt like it");
+    assert.equal(judgeChildren(), 0, "no judge child stays alive");
+  } finally {
+    config.typesafePython = savedPython;
+  }
+});
+
+test("a judge call the user cancelled is a failed verdict, and its Python child is gone at once", { skip }, async () => {
+  jev.replies.push({ nouls: SAFE, hold: true });
+  const cancel = new AbortController();
+  const droppedBefore = jev.dropped();
+  const call = judgePermission(PERM, settings(jev.url), saved, undefined, cancel.signal);
+  await waitFor(() => jev.held() > 0);
+  const cancelledAt = Date.now();
+  cancel.abort();
+  const v = await call;
+  assert.equal(v.outcome, "failed");
+  assert.match(v.note, /cancelled/);
+  assert.ok(Date.now() - cancelledAt < 2_000, "the cancel answered at once, it did not wait for the judge");
+  assert.equal(judgeChildren(), 0, "no judge child stays alive");
+  await waitFor(() => (jev.dropped() > droppedBefore ? 1 : undefined), 5_000);
+});
+
+test("the judge subprocess carries no token, no master key, and no TYPESAFE_* variable", () => {
+  const env = judgeChildEnv({
+    PATH: "/usr/bin",
+    HOME: "/srv",
+    HTTPS_PROXY: "http://proxy:8080",
+    NO_PROXY: "127.0.0.1",
+    PI_WORKBENCH_SESSION: "s",
+    WORKBENCH_MASTER_KEY: "the-master-key",
+    TYPESAFE_API_KEY: "a-jev-token-in-the-environment",
+    TYPESAFE_BASE_URL: "https://api.typesafe.ai/v1",
+    TYPESAFE_DEFAULT_MODEL: "jev-1.14.0",
+    TYPESAFE_LOGS_LEVEL: "debug",
+  });
+  assert.deepEqual(Object.keys(env).sort(), ["HOME", "HTTPS_PROXY", "NO_PROXY", "PATH", "PI_WORKBENCH_SESSION"]);
+});
+
+test("a TYPESAFE_* variable in the server's environment does not decide where Jev is called or with which key", { skip }, async () => {
+  // A decoy judge: an SDK that read TYPESAFE_BASE_URL would land here instead of at the saved URL.
+  const decoy = await startMockJudge({ protocol: "systemone", model: "jev-latest" });
+  Object.assign(process.env, {
+    TYPESAFE_API_KEY: "env-jev-token-secret",
+    TYPESAFE_BASE_URL: decoy.url,
+    TYPESAFE_DEFAULT_MODEL: "some-other-model",
+    WORKBENCH_MASTER_KEY: "env-master-key-secret",
+  });
+  try {
+    const from = jev.requests.length;
+    const v = await judgePermission(PERM, settings(jev.url), saved);
+    assert.equal(v.outcome, "allow");
+    assert.equal(decoy.requests.length, 0, "Settings' judge URL, not TYPESAFE_BASE_URL");
+    const seen = JSON.stringify(jev.requests.slice(from));
+    assert.ok(!seen.includes("env-jev-token-secret"), "no token from the environment");
+    assert.ok(!seen.includes("env-master-key-secret"), "no master key");
+    assert.ok(seen.includes(`Bearer ${TOKEN}`), "the token Settings saved");
+  } finally {
+    for (const name of ["TYPESAFE_API_KEY", "TYPESAFE_BASE_URL", "TYPESAFE_DEFAULT_MODEL", "WORKBENCH_MASTER_KEY"]) delete process.env[name];
+    await decoy.close();
+  }
+});
+
+test("a System One judge whose Python has no SDK is a failed verdict that names the note", { skip }, async () => {
+  const savedPython = config.typesafePython;
+  config.typesafePython = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "wb-no-judge-")), "bin", "python");
+  try {
+    const from = jev.requests.length;
+    const v = await judgePermission(PERM, settings(jev.url), saved);
+    assert.equal(v.outcome, "failed");
+    assert.equal(v.by, "jev-latest");
+    assert.match(v.note, /the TypeSafe SDK is not installed/);
+    assert.match(v.note, /judge\/system_one\.py did not run/);
+    assert.ok(!v.note.includes(TOKEN), "the note names the Python, never a key");
+    assert.equal(jev.requests.length, from, "nothing left the server");
+  } finally {
+    config.typesafePython = savedPython;
+  }
+});
+
+test("a saved System One judge URL that does not end in /v1 is a failed verdict naming the fix", { skip }, async () => {
+  const url = jev.url.replace(/\/v1$/, "");
+  const from = jev.requests.length;
+  const v = await judgePermission(PERM, settings(url), saved);
+  assert.equal(v.outcome, "failed");
+  assert.match(v.note, /the judge URL must end in \/v1/);
+  assert.match(v.note, /\/v1\/systemone/);
+  assert.equal(jev.requests.length, from, "no call left the server");
+
+  // A trailing slash is still the same URL, and it still reaches the judge.
+  const slash = await judgePermission(PERM, settings(`${jev.url}/`), saved);
+  assert.equal(slash.outcome, "allow", "https://host/v1/ is https://host/v1");
+});

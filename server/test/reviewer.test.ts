@@ -21,7 +21,6 @@ import { startMockReviewer } from "./mock-reviewer.ts";
 
 const piBin = process.env.PI_BIN ?? "pi";
 const hasPi = spawnSync(piBin, ["--version"]).status === 0;
-const skip = !hasPi && "pi CLI not found";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wb-rev-"));
 process.env.DATA_DIR = path.join(tmp, "data");
@@ -31,6 +30,13 @@ process.env.HOME = path.join(tmp, "agent-home");
 process.env.AUTO_APPROVE_TIMEOUT_MS = "500";
 process.env.REVIEWER_TIMEOUT_MS = "500";
 process.env.PI_EXTENSION = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "pi-extension", "workbench.ts");
+
+// Read `config` only after this file's own environment is set, like the dynamic imports in `before`:
+// config.ts reads the environment once, when it is first imported. Every test here rates the call
+// with a System One judge first, and a System One judge is asked in a Python subprocess (issue #127),
+// so they skip when that Python has no TypeSafe SDK (AGENTS.md "Checks").
+const { typesafeSdkSkip } = await import("./typesafe-python.ts");
+const skip = (!hasPi && "pi CLI not found") || typesafeSdkSkip() || false;
 
 const JUDGE_TOKEN = "jev-secret-token";
 const CLAUDE_KEY = "claude-secret";
@@ -256,6 +262,7 @@ test("the user's Deny during a review wins: one answer, no late deny reaches pi"
   const capture = captureWrites(mgr.live.get(sessionId).proc, req.id);
   const from = events.length;
   const answeredBefore = claude.answered();
+  await reviewInFlight();
   await deny(sessionId, req);
   // Let the reviewer deliver its late verdict, then let the server handle it.
   claude.release();
@@ -274,6 +281,7 @@ test("aborting the run during a slow review cancels it: the card waits, and no a
   const from = events.length;
   const answeredBefore = claude.answered();
   const droppedBefore = claude.dropped();
+  await reviewInFlight();
   await mgr.abort(sessionId);
   const card = mgr.summary(sessionId).pending.find((r: any) => r.id === req.id);
   assert.equal(card.review, undefined, "the card is an ordinary waiting card");
@@ -291,6 +299,16 @@ test("aborting the run during a slow review cancels it: the card waits, and no a
 async function reviewCallOver(answeredBefore: number) {
   await waitFor(() => claude.answered() > answeredBefore);
   await new Promise((r) => setTimeout(r, 100));
+}
+
+/**
+ * Wait until the mock reviewer holds the call the test is about to cancel: the request is on the wire.
+ * The rating that comes before the review call is a System One call, and that one runs in a Python
+ * subprocess (issue #127, ADR 0005), so a cut made as soon as the card reads `reviewing` can land
+ * before the review request reaches the mock. Every test that cancels a review in flight waits here.
+ */
+async function reviewInFlight() {
+  await waitFor(() => claude.held() > 0);
 }
 
 /** With auto-approve off the card waits for the user; answer it with `value` and return the tool result. */

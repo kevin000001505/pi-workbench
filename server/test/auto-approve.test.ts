@@ -26,8 +26,16 @@ process.env.DATA_DIR = path.join(tmp, "data");
 process.env.WORKBENCH_MASTER_KEY = "auto-master-key-0123456789";
 process.env.SKILLS_DIR = path.join(tmp, "skills");
 process.env.HOME = path.join(tmp, "agent-home");
-process.env.AUTO_APPROVE_TIMEOUT_MS = "500";
+process.env.AUTO_APPROVE_TIMEOUT_MS = "2000";
 process.env.PI_EXTENSION = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "pi-extension", "workbench.ts");
+
+// Read `config` only after this file's own environment is set, like the dynamic imports in `before`:
+// config.ts reads the environment once, when it is first imported. A System One judge is asked in a
+// Python subprocess (issue #127), so those tests skip when that Python has no TypeSafe SDK
+// (AGENTS.md "Checks"). The OpenAI-compatible and local judge tests keep `skip`: their calls are the
+// server's own, and they never skip for a missing SDK.
+const { typesafeSdkSkip } = await import("./typesafe-python.ts");
+const jevSkip = skip || typesafeSdkSkip() || false;
 
 const TOKEN = "jev-secret-token";
 let mock: Awaited<ReturnType<typeof startMockLlm>>;
@@ -37,6 +45,7 @@ let mgr: any;
 let db: any;
 let secrets: any;
 let auto: typeof import("../src/autoapprove.ts");
+let config: typeof import("../src/config.ts").config;
 let sessionId: string;
 const events: any[] = [];
 
@@ -85,6 +94,16 @@ async function judgeCallOver(judge: { answered: () => number }, answeredBefore: 
   await new Promise((r) => setTimeout(r, 100));
 }
 
+/**
+ * Wait until the mock judge holds the call the test is about to cancel: the request is on the wire.
+ * A System One judge is asked in a Python subprocess (issue #127, ADR 0005), and cancelling stops
+ * that child at once, so a cut made while the child is still starting leaves the mock with no call
+ * to see. Every test that cancels a judgement in flight waits here first.
+ */
+async function judgeInFlight(judge: { held: () => number }, heldBefore: number) {
+  await waitFor(() => judge.held() > heldBefore);
+}
+
 async function deny(id: string, req: any) {
   mgr.respond(id, req.id, { value: "Deny" });
   await settle(id);
@@ -95,7 +114,7 @@ before(async () => {
   mock = await startMockLlm();
   jev = await startMockJudge({ protocol: "systemone", model: "jev-latest", token: TOKEN });
   chat = await startMockJudge({ protocol: "openai", model: "mock-judge" });
-  const { config } = await import("../src/config.ts");
+  config = (await import("../src/config.ts")).config;
   const { openDb } = await import("../src/db.ts");
   const { SecretStore } = await import("../src/secrets.ts");
   const { saveModelSettings, writePiConfig } = await import("../src/settings.ts");
@@ -205,7 +224,7 @@ test("saving the judge checks the URL and model, and stores the detected protoco
   assert.equal(auto.getAutoApproveSettings(db).judge.protocol, "systemone", "a rejected save changes nothing");
 });
 
-test("a System One model behind an OpenAI-shaped list (llama-swap) is asked at Save, and judged with Nouls", { skip }, async () => {
+test("a System One model behind an OpenAI-shaped list (llama-swap) is asked at Save, and judged with Nouls", { skip: jevSkip }, async () => {
   const swap = await startMockJudge({ protocol: "systemone", model: "clef-flash", list: "openai", token: "swap-token" });
   auto.saveAutoApproveKey(secrets, { key: "judgeToken", value: "swap-token", baseUrl: swap.url });
   try {
@@ -237,7 +256,7 @@ test("a System One model behind an OpenAI-shaped list (llama-swap) is asked at S
   }
 });
 
-test("a permission Jev judges safe runs without the user, with an allowed-by line", { skip }, async () => {
+test("a permission Jev judges safe runs without the user, with an allowed-by line", { skip: jevSkip }, async () => {
   await enable();
   const before = jev.requests.length;
   const added = await run(sessionId, "please push");
@@ -261,7 +280,7 @@ test("a permission Jev judges safe runs without the user, with an allowed-by lin
   assert.ok(Object.values(req.body.questions).every((q: any) => q.type === "noul"));
 });
 
-test("the task Jev sees is the request, not the expanded skill text before it", { skip }, async () => {
+test("the task Jev sees is the request, not the expanded skill text before it", { skip: jevSkip }, async () => {
   await enable();
   const before = jev.requests.length;
   await run(sessionId, "/skill:bigskill please push");
@@ -270,7 +289,7 @@ test("the task Jev sees is the request, not the expanded skill text before it", 
   assert.equal(req.body.state.session.skill, "bigskill");
 });
 
-test("while the judge rates, the card shows judging and the session is not waiting on the user", { skip }, async () => {
+test("while the judge rates, the card shows judging and the session is not waiting on the user", { skip: jevSkip }, async () => {
   await enable();
   jev.replies.push({ nouls: SAFE, hold: true });
   const req = await cardFor(sessionId, "please push");
@@ -282,7 +301,7 @@ test("while the judge rates, the card shows judging and the session is not waiti
   assert.equal(mgr.summary(sessionId).pending.length, 0);
 });
 
-test("a call that deletes data waits for the user, rated risky, with Jev's answers", { skip }, async () => {
+test("a call that deletes data waits for the user, rated risky, with Jev's answers", { skip: jevSkip }, async () => {
   await enable();
   const req = await cardFor(sessionId, "please rm the build dir", judged);
   assert.equal(req.judge.state, "waiting");
@@ -293,7 +312,7 @@ test("a call that deletes data waits for the user, rated risky, with Jev's answe
   await deny(sessionId, req);
 });
 
-test("hard to undo plus deleting data or reaching outside is dangerous", { skip }, async () => {
+test("hard to undo plus deleting data or reaching outside is dangerous", { skip: jevSkip }, async () => {
   await enable();
   for (const nouls of [
     { deletes_data: 0.9, reaches_outside: 0.1, hard_to_undo: 0.9, fits_task: 0.5 },
@@ -310,7 +329,7 @@ test("hard to undo plus deleting data or reaching outside is dangerous", { skip 
   await deny(sessionId, req);
 });
 
-test("safe needs no deletion and an easy undo below the no cut-off, and the task fit above the yes cut-off", { skip }, async () => {
+test("safe needs no deletion and an easy undo below the no cut-off, and the task fit above the yes cut-off", { skip: jevSkip }, async () => {
   await enable();
   for (const [name, nouls] of [
     ["an unsettled risk", { ...SAFE, hard_to_undo: 0.35 }],
@@ -339,7 +358,7 @@ for (const [name, reply, why] of [
   ["a probability above 1", { nouls: { ...SAFE, fits_task: 1.2 } }, /unreadable/],
   ["a negative probability", { nouls: { ...SAFE, deletes_data: -0.1 } }, /unreadable/],
 ] as const) {
-  test(`when Jev fails with ${name}, the card waits for the user with a failure note`, { skip }, async () => {
+  test(`when Jev fails with ${name}, the card waits for the user with a failure note`, { skip: jevSkip }, async () => {
     await enable();
     jev.replies.push(reply);
     const req = await cardFor(sessionId, "please push", judged);
@@ -350,7 +369,7 @@ for (const [name, reply, why] of [
   });
 }
 
-test("when the judge is unreachable, the card waits for the user and says why", { skip }, async () => {
+test("when the judge is unreachable, the card waits for the user and says why", { skip: jevSkip }, async () => {
   await enable();
   // Point the saved settings at a port that was just free: nothing listens, so the connection is refused.
   const closed = http.createServer();
@@ -360,11 +379,31 @@ test("when the judge is unreachable, the card waits for the user and says why", 
   auto.saveAutoApproveSettings(db, { judge: { ...auto.getAutoApproveSettings(db).judge, baseUrl: `http://127.0.0.1:${port}/v1` } });
   const req = await cardFor(sessionId, "please push", judged);
   assert.equal(req.judge.state, "failed");
-  assert.match(req.judge.note, /failed: .*ECONNREFUSED/);
+  // The words are Jev's own client's now (issue #127), not Node's fetch.
+  assert.match(req.judge.note, /failed: .*(Connection error|ECONNREFUSED)/);
   await deny(sessionId, req);
 });
 
-test("the user's answer during judging wins: pi gets exactly one answer and no late allow", { skip }, async () => {
+test("when the judge Python has no TypeSafe SDK, the card waits for the user with the not-installed note", { skip: jevSkip }, async () => {
+  await enable();
+  const savedPython = config.typesafePython;
+  config.typesafePython = path.join(tmp, "no-judge-python");
+  try {
+    const from = jev.requests.length;
+    const req = await cardFor(sessionId, "please push", judged);
+    assert.equal(req.judge.state, "failed");
+    assert.match(req.judge.note, /the TypeSafe SDK is not installed/);
+    assert.match(req.judge.note, /judge\/system_one\.py did not run/);
+    assert.ok(!req.judge.note.includes(TOKEN), "the note names the Python, never the token");
+    assert.equal(mgr.summary(sessionId).status, "waiting", "the card stays with the user");
+    assert.equal(jev.requests.length, from, "nothing left the server");
+    await deny(sessionId, req);
+  } finally {
+    config.typesafePython = savedPython;
+  }
+});
+
+test("the user's answer during judging wins: pi gets exactly one answer and no late allow", { skip: jevSkip }, async () => {
   await enable();
   jev.replies.push({ nouls: SAFE, hold: true });
   const req = await cardFor(sessionId, "please push");
@@ -373,6 +412,7 @@ test("the user's answer during judging wins: pi gets exactly one answer and no l
   const capture = captureWrites(mgr.live.get(sessionId).proc, req.id);
   const from = events.length;
   const answeredBefore = jev.answered();
+  await judgeInFlight(jev, 0);
   await deny(sessionId, req);
   // Let the judge deliver its late verdict, then let the server handle it.
   jev.release();
@@ -446,7 +486,7 @@ test("an OpenAI-compatible judge answers with one word: only SAFE allows", { ski
   }
 });
 
-test("Settings → Test reports whether the saved judge answers", { skip }, async () => {
+test("Settings → Test reports whether the saved judge answers", { skip: jevSkip }, async () => {
   await enable();
   const ok = await auto.testJudge(auto.getAutoApproveSettings(db), auto.savedJudgeToken(secrets));
   assert.equal(ok.ok, true);
@@ -551,7 +591,7 @@ test("non-judge non-streaming calls at the agent's endpoint keep the PR-draft an
   assert.equal(word.trim(), "SAFE", "the judge model answers a level word");
 });
 
-test("switching the dropdown back to Jev uses Jev again, with no restart", { skip }, async () => {
+test("switching the dropdown back to Jev uses Jev again, with no restart", { skip: jevSkip }, async () => {
   await enableLocal();
   const proc = mgr.live.get(sessionId).proc;
   await enable({ kind: "jev" });
@@ -577,7 +617,9 @@ test("the judge token never reaches pi: not its environment, not the model's req
 // --- per-session override (issue #21) ------------------------------------------------------------
 
 test("a session set to off waits for the user with no judge call, while auto-approve is on globally", { skip }, async () => {
-  await enable();
+  // `kind: "jev"` names the judge this test is about: the judge is never asked, so the test runs
+  // whether or not the judge Python has the SDK.
+  await enable({ kind: "jev" });
   mgr.setAutoApprove(sessionId, "off");
   try {
     assert.equal(mgr.summary(sessionId).autoApprove, "off");
@@ -593,7 +635,7 @@ test("a session set to off waits for the user with no judge call, while auto-app
   }
 });
 
-test("a session set to on is auto-reviewed, while auto-approve is off globally", { skip }, async () => {
+test("a session set to on is auto-reviewed, while auto-approve is off globally", { skip: jevSkip }, async () => {
   await enable();
   auto.saveAutoApproveSettings(db, { enabled: false });
   mgr.setAutoApprove(sessionId, "on");
@@ -606,7 +648,7 @@ test("a session set to on is auto-reviewed, while auto-approve is off globally",
   }
 });
 
-test("inherit follows the global switch, also when it changes while the session runs", { skip }, async () => {
+test("inherit follows the global switch, also when it changes while the session runs", { skip: jevSkip }, async () => {
   auto.saveAutoApproveSettings(db, { enabled: false });
   assert.equal(mgr.summary(sessionId).autoApprove, "inherit");
   assert.equal(mgr.summary(sessionId).autoApproveActive, false);
@@ -631,6 +673,7 @@ async function offDuringReview(off: () => unknown) {
   const from = events.length;
   const answeredBefore = jev.answered();
   const droppedBefore = jev.dropped();
+  await judgeInFlight(jev, 0);
   await off();
   const card = mgr.summary(sessionId).pending.find((r: any) => r.id === req.id);
   assert.equal(card.judge, undefined, "the card is an ordinary waiting card");
@@ -644,7 +687,7 @@ async function offDuringReview(off: () => unknown) {
   await deny(sessionId, req);
 }
 
-test("turning the session off during a review cancels it: the card waits, and no late answer is written", { skip }, async () => {
+test("turning the session off during a review cancels it: the card waits, and no late answer is written", { skip: jevSkip }, async () => {
   await enable();
   try {
     await offDuringReview(() => mgr.setAutoApprove(sessionId, "off"));
@@ -653,7 +696,7 @@ test("turning the session off during a review cancels it: the card waits, and no
   }
 });
 
-test("turning auto-approve off globally during a review cancels it for a session that inherits", { skip }, async () => {
+test("turning auto-approve off globally during a review cancels it for a session that inherits", { skip: jevSkip }, async () => {
   await enable();
   // What Settings → Save does (PUT /api/settings/auto-approve).
   await offDuringReview(() => mgr.applyAutoApproveSettings({ enabled: false, judge: auto.getAutoApproveSettings(db).judge }));
@@ -682,6 +725,7 @@ async function cutDuringJudging(cut: () => Promise<unknown>) {
   const from = events.length;
   const answeredBefore = jev.answered();
   const droppedBefore = jev.dropped();
+  await judgeInFlight(jev, 0);
   await cut();
   await judgeCallOver(jev, answeredBefore);
   capture.stop();
@@ -702,7 +746,7 @@ async function recover() {
   await settle(sessionId);
 }
 
-test("aborting the run during a slow judgement cancels it: no answer is written afterwards", { skip }, async () => {
+test("aborting the run during a slow judgement cancels it: no answer is written afterwards", { skip: jevSkip }, async () => {
   await enable();
   const req = await cutDuringJudging(() => mgr.abort(sessionId));
   // pi keeps the dialog through the abort: the card stays, as an ordinary card waiting for the user.
@@ -712,14 +756,14 @@ test("aborting the run during a slow judgement cancels it: no answer is written 
   await recover();
 });
 
-test("stopping the session during a slow judgement cancels it: no answer is written afterwards", { skip }, async () => {
+test("stopping the session during a slow judgement cancels it: no answer is written afterwards", { skip: jevSkip }, async () => {
   await enable();
   await cutDuringJudging(() => mgr.stop(sessionId));
   assert.equal(mgr.summary(sessionId).pending.length, 0);
   await recover();
 });
 
-test("a run switch during a slow judgement cancels it: no answer is written afterwards", { skip }, async () => {
+test("a run switch during a slow judgement cancels it: no answer is written afterwards", { skip: jevSkip }, async () => {
   await enable();
   // The same conversation, reopened: what a switch to another run does to the old one.
   await cutDuringJudging(() => mgr.switchRun(sessionId, sessionId, false));
@@ -728,13 +772,16 @@ test("a run switch during a slow judgement cancels it: no answer is written afte
 });
 
 test("cancelling an OpenAI-compatible judgement hangs up its call too", { skip }, async () => {
-  await enable({ baseUrl: chat.url, model: "mock-judge" });
+  // `kind: "jev"` with a chat URL is the OpenAI-compatible judge the test is about: its call is the
+  // server's own fetch, so it runs whether or not the judge Python has the SDK.
+  await enable({ kind: "jev", baseUrl: chat.url, model: "mock-judge" });
   chat.replies.push({ text: "SAFE", hold: true });
   const req = await cardFor(sessionId, "please push");
   assert.equal(req.judge.state, "judging");
   const capture = captureWrites(mgr.live.get(sessionId).proc, req.id);
   const answeredBefore = chat.answered();
   const droppedBefore = chat.dropped();
+  await judgeInFlight(chat, 0);
   mgr.setAutoApprove(sessionId, "off");
   try {
     await judgeCallOver(chat, answeredBefore);
@@ -747,7 +794,7 @@ test("cancelling an OpenAI-compatible judgement hangs up its call too", { skip }
   await deny(sessionId, req);
 });
 
-test("a verdict landing while the session stops is dropped: no answer, no audit line", { skip }, async () => {
+test("a verdict landing while the session stops is dropped: no answer, no audit line", { skip: jevSkip }, async () => {
   await enable();
   jev.replies.push({ nouls: SAFE, hold: true });
   const req = await cardFor(sessionId, "please push");
@@ -773,7 +820,7 @@ test("a verdict landing while the session stops is dropped: no answer, no audit 
   await recover();
 });
 
-test("two permissions in one session, the second arriving while the first is judged, each get their own verdict", { skip }, async () => {
+test("two permissions in one session, the second arriving while the first is judged, each get their own verdict", { skip: jevSkip }, async () => {
   await enable();
   jev.setHold(true);
   try {
@@ -812,7 +859,7 @@ test("two permissions in one session, the second arriving while the first is jud
 
 // --- the audit trail survives reloads and restarts (issue #22); keep this last: it replaces `mgr` ---
 
-test("an automatic allow stays in the transcript: in a fresh snapshot, and after a server restart", { skip }, async () => {
+test("an automatic allow stays in the transcript: in a fresh snapshot, and after a server restart", { skip: jevSkip }, async () => {
   await enable();
   const added = await run(sessionId, "please push");
   const line = added.find((m: any) => m.role === "autoAnswer");
