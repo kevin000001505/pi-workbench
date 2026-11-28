@@ -10,7 +10,8 @@ and writes exactly one JSON line on stdout:
 `status` and `detail` come only with an HTTP failure: the response status and the server's own
 reason read off the error body (TypeSafe's `detail`, an OpenAI-style `error.message`, or the plain
 text body). `detail` is never the SDK's folded message, so the server can put it in the note as the
-TypeScript client did before. `message` is always a short reason and never carries the API key.
+TypeScript client did before. `message` and `detail` are each capped at MAX_MESSAGE_CHARS, and
+`message` is always a short reason that never carries the API key.
 
 The request:
 
@@ -58,8 +59,9 @@ MAX_RETRIES = 3
 RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 
 
-# The SDK's own message for a failure the server cannot name better: never the API key.
-MAX_MESSAGE = 400
+# The cap on the text a failure carries back: the message, and the server's own reason too.
+# A server's reason can be a whole body, and the server puts what it reads on a card.
+MAX_MESSAGE_CHARS = 400
 
 
 def reply(payload: dict) -> None:
@@ -67,11 +69,11 @@ def reply(payload: dict) -> None:
 
 
 def fail(kind: str, message: str, status: int | None = None, detail: str | None = None) -> None:
-    out = {"ok": False, "kind": kind, "message": message[:MAX_MESSAGE]}
+    out = {"ok": False, "kind": kind, "message": message[:MAX_MESSAGE_CHARS]}
     if status is not None:
         out["status"] = status
     if detail is not None:
-        out["detail"] = detail
+        out["detail"] = detail[:MAX_MESSAGE_CHARS]
     reply(out)
 
 

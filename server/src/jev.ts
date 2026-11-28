@@ -54,13 +54,18 @@ export type SystemOneAnswers = Record<string, { type?: string; noul?: unknown }>
 /** What a passing call answers: the model that answered, and its answers. */
 export type SystemOneResult = { model?: string; answers?: SystemOneAnswers };
 
+/** The failure kinds the script may answer with. One list, so the script, this validator and the
+ * note words cannot drift apart. */
+export const SYSTEM_ONE_FAILURE_KINDS = ["http", "timeout", "connection", "sdk"] as const;
+export type SystemOneFailureKind = (typeof SYSTEM_ONE_FAILURE_KINDS)[number];
+
 /** The one JSON line the script writes on stdout. `status` and `detail` come with an HTTP failure. */
 export type SystemOneReply =
   | { ok: true; result: SystemOneResult }
-  | { ok: false; kind: "http" | "timeout" | "connection" | "sdk"; status?: number; detail?: string; message?: string };
+  | { ok: false; kind: SystemOneFailureKind; status?: number; detail?: string; message?: string };
 
 /** How the call went wrong. `aborted` is the server's own kind: a cancel killed the child. */
-export type SystemOneFailure = { kind: "http" | "timeout" | "connection" | "sdk" | "aborted"; status?: number; detail?: string; message: string };
+export type SystemOneFailure = { kind: SystemOneFailureKind | "aborted"; status?: number; detail?: string; message: string };
 export type SystemOneCall = { ok: true; result: SystemOneResult } | { ok: false; failure: SystemOneFailure };
 
 /** The saved judge URL's SDK base URL, or nothing when it is not a System One URL.
@@ -103,8 +108,17 @@ function readReply(stdout: string): SystemOneReply | undefined {
   }
   const r = parsed as SystemOneReply;
   if (r?.ok === true) return typeof r.result === "object" && r.result !== null ? r : undefined;
-  if (r?.ok === false) return ["http", "timeout", "connection", "sdk"].includes(r.kind) ? r : undefined;
+  if (r?.ok === false) return (SYSTEM_ONE_FAILURE_KINDS as readonly string[]).includes(r.kind) ? r : undefined;
   return undefined;
+}
+
+/** Why a child that answered nothing usable failed. It names what the child did, so a working SDK
+ * install is never called missing, and a child that exited says its exit code. */
+function unreadableChild(code: number | null, signal: NodeJS.Signals | null): string {
+  if (signal) return `judge/${path.basename(JUDGE_SCRIPT)} was killed by ${signal}`;
+  if (code === 0) return `judge/${path.basename(JUDGE_SCRIPT)} answered with nothing the server can read (stdout is not one JSON line)`;
+  if (code === null) return noSdk();
+  return `${noSdk()} (exit code ${code})`;
 }
 
 /** Ask Jev once. Never throws: a failure is the answer. `cancel` kills the child at once. */
@@ -153,14 +167,14 @@ export function callSystemOne(request: SystemOneRequest, cancel?: AbortSignal): 
     child.stdout.on("error", () => {});
     child.stdin.on("error", () => {});
     child.on("error", () => done({ ok: false, failure: { kind: "sdk", message: noSdk() } }));
-    child.on("close", () => {
+    child.on("close", (code, signal) => {
       if (killed) {
         done(killed === "aborted" ? { ok: false, failure: { kind: "aborted", message: "the judge call was cancelled" } } : { ok: false, failure: { kind: "timeout", message: "the judge call did not answer in time" } });
         return;
       }
       const reply = readReply(stdout);
       if (!reply) {
-        done({ ok: false, failure: { kind: "sdk", message: noSdk() } });
+        done({ ok: false, failure: { kind: "sdk", message: unreadableChild(code, signal) } });
         return;
       }
       if (reply.ok) {
