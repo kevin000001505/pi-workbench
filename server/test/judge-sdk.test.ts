@@ -14,7 +14,7 @@ import path from "node:path";
 import { after, before, test } from "node:test";
 import { DANGEROUS, RISKY, SAFE, startMockJudge } from "./mock-judge.ts";
 import { typesafeSdkSkip } from "./typesafe-python.ts";
-import { configureAutoApprove, getAutoApproveSettings, JEV_DEFAULT_BASE_URL, JEV_DEFAULT_MODEL, jevBaseUrl, jevModel, judgeName, judgePermission, listModelsFor, saveAutoApproveKey, savedJudgeToken, testJudge } from "../src/autoapprove.ts";
+import { configureAutoApprove, getAutoApproveSettings, JEV_DEFAULT_BASE_URL, JEV_DEFAULT_MODEL, jevBaseUrl, jevModel, judgeName, judgePermission, listModelsFor, saveAutoApproveKey, saveAutoApproveSettings, savedJudgeToken, testJudge } from "../src/autoapprove.ts";
 import { callSystemOne, judgeChildEnv, KILL_GRACE_MS } from "../src/jev.ts";
 import { config } from "../src/config.ts";
 import { openDb } from "../src/db.ts";
@@ -627,6 +627,53 @@ test("Save still refuses a model the judge URL does not serve, and asks no probe
   const from = jev.requests.length;
   await assert.rejects(configureAutoApprove(db, secrets, saveInput(jev.url, "jev-typo")), /jev-typo is not served at/, "the typo check is unchanged");
   assert.deepEqual(jev.requests.slice(from).map((r) => r.path), ["/v1/models"], "the list check comes before any probe");
+});
+
+// --- Settings → Save across a Risk judge kind switch (issue #134) -----------------------------
+
+test("Save of a Jev judge over a saved local judge with the same URL and model probes it, not carrying openai over", { skip }, async () => {
+  const swap = await startSwapJudge("swap-token");
+  const { db, secrets } = saveStore("swap-token", swap.url);
+  try {
+    // A local Save lists the agent's endpoint, not this URL, so the local judge goes in through the plain store.
+    saveAutoApproveSettings(db, { judge: { kind: "local", baseUrl: swap.url, model: "clef-flash", protocol: "openai" } });
+    const stored = await configureAutoApprove(db, secrets, { enabled: true, judge: { kind: "jev", baseUrl: swap.url, model: "clef-flash" } });
+    assert.equal(stored.judge.kind, "jev");
+    assert.equal(stored.judge.protocol, "systemone", "the protocol the probe of the URL finds, not the local judge's openai");
+    assert.ok(swap.requests.some((r) => r.path === "/v1/models"), "the URL received the list request");
+  } finally {
+    await swap.close();
+  }
+});
+
+test("Save of a Jev judge with empty overrides over a saved local judge is the hosted judge, with no request", async () => {
+  const local = await startMockJudge({ protocol: "openai", model: "local-model" });
+  const { db, secrets } = saveStore(TOKEN, JEV_DEFAULT_BASE_URL);
+  try {
+    saveAutoApproveSettings(db, { judge: { kind: "local", baseUrl: local.url, model: "local-model", protocol: "openai" } });
+    const jevFrom = jev.requests.length;
+    const stored = await configureAutoApprove(db, secrets, { enabled: true, judge: { kind: "jev", baseUrl: "", model: "" } });
+    assert.equal(stored.judge.kind, "jev");
+    assert.equal(stored.judge.protocol, "systemone");
+    assert.equal(stored.judge.baseUrl, "");
+    assert.equal(stored.judge.model, "");
+    assert.equal(judgeName(stored.judge), JEV_DEFAULT_MODEL, "a card names jev-latest");
+    assert.equal(local.requests.length, 0, "the local endpoint was not asked");
+    assert.equal(jev.requests.length, jevFrom, "no judge endpoint was asked");
+  } finally {
+    await local.close();
+  }
+});
+
+test("Saving the same Jev judge twice makes no request the second time", { skip }, async () => {
+  const { db, secrets } = saveStore(TOKEN, jev.url);
+  const first = await configureAutoApprove(db, secrets, { enabled: true, judge: { kind: "jev", baseUrl: jev.url, model: "jev-latest" } });
+  assert.equal(first.judge.protocol, "systemone");
+  const from = jev.requests.length;
+  const again = await configureAutoApprove(db, secrets, { enabled: false, judge: { kind: "jev", baseUrl: jev.url, model: "jev-latest" } });
+  assert.equal(again.judge.protocol, "systemone");
+  assert.equal(again.enabled, false);
+  assert.equal(jev.requests.length, from, "unchanged: no request");
 });
 
 test("Settings → List models fills from a TypeSafe list and from an OpenAI-compatible list (no SDK, no probe)", async () => {

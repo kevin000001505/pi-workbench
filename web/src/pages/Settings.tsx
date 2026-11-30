@@ -227,8 +227,18 @@ function AutoApproveForm() {
   const [agentProbe, setAgentProbe] = useState<string | null>(null);
   const [test, setTest] = useState<{ ok: boolean; message: string } | "running" | null>(null);
   const [rtest, setRtest] = useState<{ ok: boolean; message: string } | "running" | null>(null);
+  // Advanced opens once, on load, when a Jev judge does not use TypeSafe's defaults, so a URL or model
+  // override is never hidden; afterwards its open state is the user's (issue #135).
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   useEffect(() => {
-    api.get<{ autoApprove: AutoApproveSettings }>("/api/settings").then((s) => setA(s.autoApprove)).catch((e) => toast(e.message, "error"));
+    api
+      .get<{ autoApprove: AutoApproveSettings }>("/api/settings")
+      .then((s) => {
+        const j = s.autoApprove.judge;
+        setAdvancedOpen(j.kind === "jev" && (j.baseUrl.trim() !== "" || j.model.trim() !== ""));
+        setA(s.autoApprove);
+      })
+      .catch((e) => toast(e.message, "error"));
   }, [toast]);
 
   /** The URL's model list also says which protocol it speaks; the token goes along only to its own host. */
@@ -266,6 +276,16 @@ function AutoApproveForm() {
 
   if (!a) return <Spinner />;
   const setJudge = (patch: Partial<AutoApproveSettings["judge"]>) => setA({ ...a, judge: { ...a.judge, ...patch } });
+  /**
+   * Picking another Risk judge starts that kind from its own defaults: the URL and model overrides
+   * go, and the form's protocol is the new kind's (the hosted Jev judge speaks System One). Save
+   * still stores the protocol the server works out; the cut-offs and the saved keys stay.
+   */
+  const switchKind = (kind: JudgeKind) => {
+    if (kind === a.judge.kind) return;
+    setList(null);
+    setJudge({ kind, baseUrl: "", model: "", protocol: kind === "jev" ? "systemone" : "openai" });
+  };
   const setReviewer = (patch: Partial<ReviewerSettings>) => setA({ ...a, reviewer: { ...a.reviewer, ...patch } });
   const listed = list && typeof list === "object" ? list : null;
   // An OpenAI-shaped list (llama-swap) can hold System One models too; Save finds out which the model speaks.
@@ -344,7 +364,7 @@ function AutoApproveForm() {
       </label>
       <label>
         Risk judge
-        <select className="input" value={a.judge.kind} onChange={(e) => setJudge({ kind: e.target.value as JudgeKind })}>
+        <select className="input" value={a.judge.kind} onChange={(e) => switchKind(e.target.value as JudgeKind)}>
           <option value="jev">Jev API</option>
           <option value="local">Local model (the agent's endpoint)</option>
         </select>
@@ -389,7 +409,7 @@ function AutoApproveForm() {
               Stored encrypted and never shown again. It is sent only to the host it was saved for, and never given to the agent.
             </span>
           </label>
-          <details>
+          <details open={advancedOpen} onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}>
             <summary className="muted small">Advanced: a different model, or a self-hosted System One endpoint</summary>
             <label>
               Risk judge URL
