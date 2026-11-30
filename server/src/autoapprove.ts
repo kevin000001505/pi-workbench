@@ -190,7 +190,9 @@ function validateReviewer(r: AutoApproveSettings["reviewer"]) {
 
 /**
  * Settings → Save: when the judge URL or model changes, list the URL's models, refuse a model the
- * URL does not serve, and store the protocol the model speaks. An unchanged judge is not asked, so
+ * URL does not serve, and store the protocol the model speaks. A change of kind is a change of
+ * judge, so a protocol is never carried over from the other kind (issue #134). An unchanged judge
+ * (same kind, URL and model) is not asked, so
  * the switch can always be turned off, even while the judge is down. When no reviewer URL is
  * given and the provider changes, the provider's public API is stored for it.
  * The "local" kind runs on the agent's own endpoint (the model settings' base URL and LLM key);
@@ -204,7 +206,7 @@ export async function configureAutoApprove(db: Db, secrets: SecretStore, input: 
   const kind: JudgeKind = inJ?.kind === "local" || inJ?.kind === "jev" ? inJ.kind : saved.kind;
   const unchanged =
     !inJ ||
-    (kind === "jev" && inJ.baseUrl === saved.baseUrl && inJ.model === saved.model) ||
+    (kind === "jev" && inJ.baseUrl === saved.baseUrl && inJ.model === saved.model && saved.kind === "jev") ||
     (kind === "local" && inJ.model === saved.model && saved.kind === "local");
   if (unchanged) {
     return saveAutoApproveSettings(db, { ...input, judge: inJ && { ...inJ, kind, protocol: saved.protocol } });
